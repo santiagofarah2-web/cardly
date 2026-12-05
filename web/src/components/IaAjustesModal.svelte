@@ -1,13 +1,14 @@
 <script lang="ts">
   import { onMount } from "svelte";
   import { store } from "../lib/store.svelte";
-  import { cargarConfig, elegirModelo, modeloElegido, type JitterConfig } from "../lib/jitter";
+  import { cargarConfig, elegirModelo, elegirModo, modeloElegido, modoElegido, MODOS_POR_DEFECTO, type JitterConfig, type Modo } from "../lib/jitter";
 
   type Aj = { modelo: string; esfuerzo: string; tope_usd_dia: number; gastado_24h: number; planes_24h: number; clave: boolean };
   let aj = $state<Aj | null>(null);
   let error = $state("");
   let jit = $state<JitterConfig | null>(null);
   let modeloJ = $state("");
+  let modoJ = $state<Modo>(modoElegido());
 
   onMount(async () => {
     jit = await cargarConfig(true);
@@ -48,6 +49,12 @@
         <dd>
           <select bind:value={modeloJ} onchange={() => elegirModelo(modeloJ)}>
             {#each jit.modelos as m}<option value={m.id}>{m.label}</option>{/each}
+          </select>
+        </dd>
+        <dt>Modo (prompt)</dt>
+        <dd>
+          <select bind:value={modoJ} onchange={() => elegirModo(modoJ)}>
+            {#each jit.modos ?? MODOS_POR_DEFECTO as m}<option value={m.id}>{m.label}</option>{/each}
           </select>
         </dd>
         <dt>Esfuerzo</dt><dd>{jit.esfuerzo}</dd>

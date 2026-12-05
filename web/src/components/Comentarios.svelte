@@ -158,7 +158,7 @@
 
 <style>
   .modal-backdrop { position: fixed; inset: 0; background: rgba(0, 0, 0, 0.5); display: flex; align-items: center; justify-content: center; z-index: 1000; }
-  .box { background: var(--bg, #fff); color: var(--fg, #222); border-radius: 10px; padding: 18px; width: min(720px, 94vw); max-height: 88vh; overflow: auto; display: flex; flex-direction: column; gap: 10px; }
+  .box { background: var(--canvas-elevated, #fff); color: var(--fg, #222); border-radius: 10px; padding: 18px; width: min(720px, 94vw); max-height: 88vh; overflow: auto; display: flex; flex-direction: column; gap: 10px; }
   h3 { margin: 0; }
   textarea, input:not([type="checkbox"]) { width: 100%; padding: 8px; border: 1px solid #8884; border-radius: 6px; background: transparent; color: inherit; font: inherit; box-sizing: border-box; }
   .row { display: flex; gap: 8px; justify-content: flex-end; flex-wrap: wrap; }

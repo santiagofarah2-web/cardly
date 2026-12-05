@@ -42,7 +42,7 @@
 
 <style>
   .modal-backdrop { position: fixed; inset: 0; background: rgba(0, 0, 0, 0.5); display: flex; align-items: center; justify-content: center; z-index: 1000; }
-  .box { background: var(--bg, #fff); color: var(--fg, #222); border-radius: 10px; padding: 18px; width: min(520px, 94vw); display: flex; flex-direction: column; gap: 8px; }
+  .box { background: var(--canvas-elevated, #fff); color: var(--fg, #222); border-radius: 10px; padding: 18px; width: min(520px, 94vw); display: flex; flex-direction: column; gap: 8px; }
   h3, h4 { margin: 0; }
   dl { display: grid; grid-template-columns: auto 1fr; gap: 4px 14px; margin: 0; }
   dt { opacity: 0.65; }

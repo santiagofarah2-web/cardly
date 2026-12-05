@@ -4,6 +4,7 @@
 pub mod ai;
 pub mod auth;
 pub mod cas;
+pub mod comentarios;
 pub mod config;
 pub mod demo;
 pub mod files;
@@ -163,6 +164,14 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             put(plugins::put_plugin_state_handler)
                 .layer(DefaultBodyLimit::max(plugins::MAX_PLUGIN_BYTES + 64 * 1024)),
         )
+        // Comentarios con IA (ver comentarios.rs)
+        .route(
+            "/api/comentarios",
+            get(comentarios::listar_handler).post(comentarios::crear_handler),
+        )
+        .route("/api/comentarios/plan", post(comentarios::plan_handler))
+        .route("/api/comentarios/planes/{id}/aplicar", post(comentarios::aplicar_handler))
+        .route("/api/comentarios/planes/{id}/descartar", post(comentarios::descartar_handler))
         // Puente con Anki de escritorio (bearer CARDLY_PUENTE_TOKEN, ver puente.rs)
         .route("/api/puente/estado", get(puente::estado_handler))
         .route("/api/puente/respaldo", post(puente::respaldo_handler))

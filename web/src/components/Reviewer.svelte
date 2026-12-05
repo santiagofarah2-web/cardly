@@ -36,6 +36,7 @@
   import { nodesToHtml } from "../lib/renderCard";
   import { store } from "../lib/store.svelte";
   import Icon from "./Icon.svelte";
+  import Comentarios from "./Comentarios.svelte";
 
   const FLAG_NAMES = ["No Flag", "Red", "Orange", "Green", "Blue", "Pink", "Turquoise", "Purple"];
   const FLAG_COLORS = [
@@ -917,7 +918,17 @@
     }
   }
 
+  let comentariosOpen = $state(false);
+
   function onWindowKeydown(e: KeyboardEvent) {
+    if (!comentariosOpen && card && !e.metaKey && !e.ctrlKey && !e.altKey && e.key === "c" && !store.hasOpenModal) {
+      const t = (e.target as HTMLElement | null)?.tagName;
+      if (t !== "INPUT" && t !== "TEXTAREA" && t !== "SELECT") {
+        e.preventDefault();
+        comentariosOpen = true;
+        return;
+      }
+    }
     const tag = (e.target as HTMLElement | null)?.tagName;
     if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
     handleShortcut(e);
@@ -997,6 +1008,7 @@
       >
         Edit
       </button>
+      <button class="anki-btn" title="Comentar (C)" disabled={!card} onclick={() => (comentariosOpen = true)}>Comentar</button>
       <PluginSlot id="reviewer:actions" class="reviewer-actions-slot" />
     </div>
 
@@ -1177,6 +1189,10 @@
     </div>
   </footer>
 </main>
+
+{#if card}
+  <Comentarios cardId={Number(card.id)} noteId={Number(card.noteId)} bind:open={comentariosOpen} />
+{/if}
 
 <style>
   .reviewer-screen {

@@ -5,6 +5,7 @@ pub mod ai;
 pub mod auth;
 pub mod cas;
 pub mod comentarios;
+pub mod jitter;
 pub mod config;
 pub mod demo;
 pub mod files;
@@ -164,6 +165,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             put(plugins::put_plugin_state_handler)
                 .layer(DefaultBodyLimit::max(plugins::MAX_PLUGIN_BYTES + 64 * 1024)),
         )
+        // Jitter (ver jitter.rs)
+        .route("/api/jitter/variante", post(jitter::variante_handler))
+        .route("/api/jitter/precarga", post(jitter::precarga_handler))
+        .route("/api/jitter/config", get(jitter::config_handler))
         // Comentarios con IA (ver comentarios.rs)
         .route(
             "/api/comentarios",

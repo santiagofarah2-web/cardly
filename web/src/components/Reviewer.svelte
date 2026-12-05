@@ -37,6 +37,7 @@
   import { store } from "../lib/store.svelte";
   import Icon from "./Icon.svelte";
   import Comentarios from "./Comentarios.svelte";
+  import { alternarJitterEn, jitterActivoEn, pedirVariante, precargar, type Variante } from "../lib/jitter";
 
   const FLAG_NAMES = ["No Flag", "Red", "Orange", "Green", "Blue", "Pink", "Turquoise", "Purple"];
   const FLAG_COLORS = [
@@ -59,6 +60,21 @@
   let rendered = $state<RenderCardResponse | null>(null);
   let questionHtml = $state<string>("");
   let answerHtml = $state<string>("");
+
+  // Jitter: variante de la pregunta generada en el servidor. La nota nunca se toca.
+  let jitterOn = $state(false);
+  let jitterVar = $state<Variante | null>(null);
+  let jitterOriginal = $state(false);
+  let jitterBusy = $state(false);
+  let jitterAvisado = false;
+  let jitterUltimaCarta = 0;
+  let frameCss = "";
+  let frameBodyClass = "";
+  let qOrigHtml = "";
+  let aPreHtml = "";
+  let aFinalHtml = "";
+  let flagActual = 0;
+  let marcadaActual = false;
   let questionAvTags = $state<AVTag[]>([]);
   let answerAvTags = $state<AVTag[]>([]);
   let deckConf = $state<DeckConfig_Config | null>(null);
@@ -116,6 +132,7 @@
 <link rel="stylesheet" href="/_anki/css/webview.css">
 <link rel="stylesheet" href="/_anki/css/reviewer.css">
 <style>
+.aj-sep{margin:1.4rem 0;border:0;border-top:1px solid rgba(128,128,128,.4)}.aj-enunciado{margin-bottom:.4rem}
   html, body { margin: 0; padding: 16px 20px; min-height: 100%; box-sizing: border-box; overflow-x: hidden; word-wrap: break-word; -webkit-user-select: text; user-select: text; }
   .card { margin: 0 auto; max-width: 900px; }
   .card img, .card video, .card svg { max-width: 100%; height: auto; }
@@ -545,6 +562,30 @@
     }
   }
 
+  function pintarPregunta(qh: string, ah: string) {
+    runInCardFrame((win) => {
+      syncIframeTheme();
+      if (typeof win._showQuestion === "function") {
+        win._showQuestion(qh, ah, frameBodyClass);
+      } else {
+        const qa = win.document.getElementById("qa");
+        if (qa) qa.innerHTML = qh;
+      }
+      if (typeof win._drawFlag === "function") win._drawFlag(flagActual);
+      if (typeof win._drawMark === "function") win._drawMark(marcadaActual);
+      setTimeout(() => {
+        const inp = win.document.getElementById("typeans") as HTMLInputElement | null;
+        inp?.focus();
+      }, 60);
+    });
+  }
+
+  function respuestaHtml(): string {
+    const css = `<style>${rendered?.css ?? ""}</style>`;
+    if (jitterVar && !jitterOriginal) return `${css}${jitterVar.respuesta}<hr class="aj-sep">${aFinalHtml}`;
+    return `${css}${aFinalHtml}`;
+  }
+
   async function showQuestionSide() {
     if (!card || !rendered || !note) return;
     phase = "question";
@@ -554,29 +595,42 @@
     const qWithBtns = replaceAvPlaceholders(questionHtml);
     const qFinal = await filterTypeAnswerQuestion(qWithBtns);
     const css = `<style>${rendered.css}</style>`;
-    const qHtml = css + qFinal;
-    const aHtmlPreload = answerHtml;
+    frameCss = css;
+    qOrigHtml = css + qFinal;
+    aPreHtml = answerHtml;
+    frameBodyClass = `card card${card.templateIdx + 1}${store.isDark ? " nightMode night-mode" : ""}`;
+    flagActual = card.flags & 7;
+    marcadaActual = note.tags.some((t) => t.toLowerCase() === "marked");
 
-    const bodyClass = `card card${card.templateIdx + 1}${store.isDark ? " nightMode night-mode" : ""}`;
-    const flag = card.flags & 7;
-    const isMarked = note.tags.some((t) => t.toLowerCase() === "marked");
+    const cardId = Number(card.id);
+    if (cardId !== jitterUltimaCarta) {
+      jitterUltimaCarta = cardId;
+      jitterOriginal = false;
+    }
+    jitterVar = null;
+    jitterOn = jitterActivoEn(Number(card.originalDeckId || card.deckId));
 
-    runInCardFrame((win) => {
-      syncIframeTheme();
-      if (typeof win._showQuestion === "function") {
-        win._showQuestion(qHtml, aHtmlPreload, bodyClass);
-      } else {
-        const qa = win.document.getElementById("qa");
-        if (qa) qa.innerHTML = qHtml;
+    if (jitterOn) {
+      // Precarga de las próximas cartas en segundo plano (no espera).
+      void getQueuedCards({ fetchLimit: 4, intradayLearningOnly: false })
+        .then((q) => precargar(q.cards.slice(1).map((c) => Number(c.card?.id)).filter((n) => n > 0)))
+        .catch(() => {});
+      pintarPregunta(
+        `${css}<div style="opacity:.55;padding:2.5rem 1rem;text-align:center">Generando variante…</div>`,
+        aPreHtml,
+      );
+      jitterBusy = true;
+      const r = await pedirVariante(cardId);
+      jitterBusy = false;
+      if (!card || Number(card.id) !== cardId || phase !== "question") return;
+      if ("variante" in r) {
+        jitterVar = r.variante;
+      } else if ("error" in r && !jitterAvisado) {
+        jitterAvisado = true;
+        store.toast(`Jitter: ${r.error}`, "warning");
       }
-      if (typeof win._drawFlag === "function") win._drawFlag(flag);
-      if (typeof win._drawMark === "function") win._drawMark(isMarked);
-      // Focus typed answer input if present
-      setTimeout(() => {
-        const inp = win.document.getElementById("typeans") as HTMLInputElement | null;
-        inp?.focus();
-      }, 60);
-    });
+    }
+    pintarPregunta(jitterVar && !jitterOriginal ? css + jitterVar.pregunta : qOrigHtml, aPreHtml);
 
     const autoplay = deckConf ? !deckConf.disableAutoplay : true;
     if (autoplay && questionAvTags.length > 0) {
@@ -590,6 +644,32 @@
       deckId: Number(card.deckId),
       phase: "question",
     });
+  }
+
+  function alternarOriginal() {
+    if (!jitterVar) return;
+    jitterOriginal = !jitterOriginal;
+    if (phase === "question") {
+      pintarPregunta(jitterOriginal ? qOrigHtml : frameCss + jitterVar.pregunta, aPreHtml);
+    } else if (phase === "answer") {
+      const html = respuestaHtml();
+      runInCardFrame((win) => {
+        if (typeof win._showAnswer === "function") win._showAnswer(html);
+        else {
+          const qa = win.document.getElementById("qa");
+          if (qa) qa.innerHTML = html;
+        }
+      });
+    }
+  }
+
+  async function alternarJitterDeck() {
+    if (!card) return;
+    const on = alternarJitterEn(Number(card.originalDeckId || card.deckId));
+    store.toast(on ? "Jitter activado en este mazo" : "Jitter desactivado en este mazo");
+    jitterAvisado = false;
+    if (phase === "question") await showQuestionSide();
+    else jitterOn = on;
   }
 
   async function revealAnswer() {
@@ -611,8 +691,8 @@
     }
 
     const aWithBtns = replaceAvPlaceholders(answerHtml);
-    const aFinal = await filterTypeAnswerAnswer(aWithBtns);
-    const aHtml = `<style>${rendered.css}</style>${aFinal}`;
+    aFinalHtml = await filterTypeAnswerAnswer(aWithBtns);
+    const aHtml = respuestaHtml();
 
     runInCardFrame((win) => {
       if (typeof win._showAnswer === "function") {
@@ -1016,6 +1096,22 @@
       >
         Edit
       </button>
+      <button
+        class="anki-btn"
+        class:jitter-on={jitterOn}
+        title="Jitter: variante de la pregunta con IA en este mazo"
+        disabled={!card}
+        onclick={alternarJitterDeck}
+      >
+        Jitter {jitterOn ? "●" : "○"}
+      </button>
+      {#if jitterVar}
+        <button class="anki-btn" title="Alternar entre la variante y la carta original" onclick={alternarOriginal}>
+          {jitterOriginal ? "Ver variante" : "Ver original"}
+        </button>
+      {:else if jitterBusy}
+        <span class="jitter-espera">generando…</span>
+      {/if}
       <button class="anki-btn" title="Comentar (C)" disabled={!card} onclick={() => (comentariosOpen = true)}>Comentar</button>
       <PluginSlot id="reviewer:actions" class="reviewer-actions-slot" />
     </div>
@@ -1203,6 +1299,8 @@
 {/if}
 
 <style>
+  .jitter-on { font-weight: 600; }
+  .jitter-espera { opacity: 0.6; font-size: 0.85em; align-self: center; }
   .reviewer-screen {
     flex: 1;
     display: flex;

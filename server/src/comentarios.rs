@@ -106,6 +106,7 @@ fn abrir_db(rt: &UserRuntime) -> rusqlite::Result<Connection> {
             segundos real not null default 0, usd real not null default 0, modelo text not null default '',
             error text not null default '', creado integer not null);",
     )?;
+    let _ = conn.execute("alter table planes add column indicacion text not null default ''", []);
     Ok(conn)
 }
 
@@ -191,6 +192,12 @@ pub struct CartaCtx {
     /// Número de carta 1-based (c1 = 1).
     pub ord: u32,
     pub suspendida: bool,
+    #[serde(default)]
+    pub intervalo: u32,
+    #[serde(default)]
+    pub lapsos: u32,
+    #[serde(default)]
+    pub nueva: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -264,7 +271,7 @@ async fn nota_ctx(state: &AppState, rt: &Arc<UserRuntime>, nid: i64, ntcache: &m
     for cid in found.ids {
         let c: Card = rpc(state, rt, "getCard", CardId { cid }).await?;
         did = if c.original_deck_id != 0 { c.original_deck_id } else { c.deck_id };
-        cartas.push(CartaCtx { cid, ord: c.template_idx + 1, suspendida: c.queue == -1 });
+        cartas.push(CartaCtx { cid, ord: c.template_idx + 1, suspendida: c.queue == -1, intervalo: c.interval, lapsos: c.lapses, nueva: c.ctype == 0 });
     }
     cartas.sort_by_key(|c| c.ord);
     let mazo = match rpc::<anki_proto::decks::Deck>(state, rt, "getDeck", anki_proto::decks::DeckId { did }).await {
@@ -650,19 +657,34 @@ pub async fn listar_handler(State(state): State<Arc<AppState>>, headers: HeaderM
 
 #[derive(Deserialize)]
 pub struct PedirPlan {
+    #[serde(default)]
     pub note_id: i64,
+    /// Comentarios concretos (de una misma nota); si falta, todos los abiertos de `note_id`.
+    #[serde(default)]
+    pub ids: Vec<i64>,
+    #[serde(default)]
+    pub indicacion: String,
 }
 
 pub async fn plan_handler(State(state): State<Arc<AppState>>, headers: HeaderMap, Json(req): Json<PedirPlan>) -> Response {
     let rt = match auth(&state, &headers) { Ok(r) => r, Err(e) => return e };
-    let comentarios: Vec<(i64, String, String)> = {
+    let mut req = req;
+    let comentarios: Vec<(i64, String, String, i64)> = {
         let db = match abrir_db(&rt) { Ok(d) => d, Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()) };
-        let mut stmt = match db.prepare("select id, etiqueta, texto from comentarios where note_id = ?1 and estado = 'abierto' order by id") { Ok(s) => s, Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()) };
-        let v: Vec<(i64, String, String)> = stmt.query_map(params![req.note_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).map(|it| it.filter_map(|r| r.ok()).collect()).unwrap_or_default();
-        v
+        let mut stmt = match db.prepare("select id, etiqueta, texto, note_id from comentarios where estado = 'abierto' order by id") { Ok(s) => s, Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()) };
+        let todos: Vec<(i64, String, String, i64)> = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).map(|it| it.filter_map(|r| r.ok()).collect()).unwrap_or_default();
+        if req.ids.is_empty() {
+            todos.into_iter().filter(|c| c.3 == req.note_id).collect()
+        } else {
+            todos.into_iter().filter(|c| req.ids.contains(&c.0)).collect()
+        }
     };
     if comentarios.is_empty() {
-        return err(StatusCode::BAD_REQUEST, "Esa nota no tiene comentarios abiertos");
+        return err(StatusCode::BAD_REQUEST, "No hay comentarios abiertos para pedir el plan");
+    }
+    req.note_id = comentarios[0].3;
+    if comentarios.iter().any(|c| c.3 != req.note_id) {
+        return err(StatusCode::BAD_REQUEST, "Un plan cubre una sola nota: elige comentarios de la misma nota");
     }
     let tope: f64 = std::env::var("CARDLY_COMENTARIOS_TOPE_USD_DIA").ok().and_then(|v| v.parse().ok()).unwrap_or(1.0);
     if let Ok(db) = abrir_db(&rt) {
@@ -689,7 +711,10 @@ pub async fn plan_handler(State(state): State<Arc<AppState>>, headers: HeaderMap
         }
     }
     let ctx = Ctx { nota, relacionadas, cloze, basic };
-    let usuario = armar_usuario(&ctx, &comentarios.iter().map(|(_, e, t)| (e.clone(), t.clone())).collect::<Vec<_>>());
+    let mut usuario = armar_usuario(&ctx, &comentarios.iter().map(|(_, e, t, _)| (e.clone(), t.clone())).collect::<Vec<_>>());
+    if !req.indicacion.trim().is_empty() {
+        usuario += &format!("\n# Indicación extra del usuario para este plan\n{}\n", req.indicacion.trim());
+    }
     let ids_txt = comentarios.iter().map(|c| c.0.to_string()).collect::<Vec<_>>().join(",");
     let ahora = now_secs();
     let (bruto, usd, modelo) = match llamar_llm(PROMPT_PLAN, &usuario).await {
@@ -705,8 +730,8 @@ pub async fn plan_handler(State(state): State<Arc<AppState>>, headers: HeaderMap
     let seg = t0.elapsed().as_secs_f64();
     let db = match abrir_db(&rt) { Ok(d) => d, Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()) };
     let r = db.execute(
-        "insert into planes (note_id, comentario_ids, estado, entendi, plan_json, ctx_json, segundos, usd, modelo, creado) values (?1,?2,'listo',?3,?4,?5,?6,?7,?8,?9)",
-        params![req.note_id, ids_txt, plan["entendi"].as_str().unwrap_or(""), plan.to_string(), serde_json::to_string(&ctx).unwrap_or_default(), seg, usd, modelo, ahora],
+        "insert into planes (note_id, comentario_ids, estado, entendi, plan_json, ctx_json, segundos, usd, modelo, creado, indicacion) values (?1,?2,'listo',?3,?4,?5,?6,?7,?8,?9,?10)",
+        params![req.note_id, ids_txt, plan["entendi"].as_str().unwrap_or(""), plan.to_string(), serde_json::to_string(&ctx).unwrap_or_default(), seg, usd, modelo, ahora, req.indicacion.trim()],
     );
     if let Err(e) = r {
         return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
@@ -848,6 +873,139 @@ async fn paso(state: &AppState, rt: &Arc<UserRuntime>, a: &Value, ctx: &Ctx) -> 
     }
 }
 
+pub async fn ajustes_handler(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    let rt = match auth(&state, &headers) { Ok(r) => r, Err(e) => return e };
+    let tope: f64 = std::env::var("CARDLY_COMENTARIOS_TOPE_USD_DIA").ok().and_then(|v| v.parse().ok()).unwrap_or(1.0);
+    let (gastado, planes): (f64, i64) = abrir_db(&rt)
+        .and_then(|db| db.query_row("select coalesce(sum(usd),0), count(*) from planes where creado > ?1", params![now_secs() - 86400], |r| Ok((r.get(0)?, r.get(1)?))))
+        .unwrap_or((0.0, 0));
+    Json(json!({
+        "comentarios": {
+            "modelo": std::env::var("CARDLY_COMENTARIOS_MODELO").unwrap_or_else(|_| "anthropic/claude-opus-5.5".into()),
+            "esfuerzo": std::env::var("CARDLY_COMENTARIOS_ESFUERZO").unwrap_or_else(|_| "medium".into()),
+            "tope_usd_dia": tope, "gastado_24h": gastado, "planes_24h": planes,
+            "clave": std::env::var("CARDLY_OPENROUTER_API_KEY").or_else(|_| std::env::var("OPENROUTER_API_KEY")).is_ok()
+        }
+    })).into_response()
+}
+
+fn ids_de(csv: &str) -> Vec<i64> {
+    csv.split(',').filter_map(|x| x.trim().parse().ok()).collect()
+}
+
+fn fila_json(r: &rusqlite::Row) -> rusqlite::Result<Value> {
+    Ok(json!({ "id": r.get::<_, i64>(0)?, "note_id": r.get::<_, i64>(1)?, "card_id": r.get::<_, i64>(2)?, "orden": r.get::<_, i64>(3)?,
+               "texto": r.get::<_, String>(4)?, "etiqueta": r.get::<_, String>(5)?, "estado": r.get::<_, String>(6)?,
+               "resuelto_por": r.get::<_, String>(7)?, "nota_resolucion": r.get::<_, String>(8)?, "creado": r.get::<_, i64>(9)?,
+               "editado": r.get::<_, i64>(10)?, "mazo": r.get::<_, String>(11)?, "tags": r.get::<_, String>(12)?,
+               "note_type": r.get::<_, String>(13)?, "anverso": r.get::<_, String>(14)? }))
+}
+const COLS: &str = "id, note_id, card_id, orden, texto, etiqueta, estado, resuelto_por, nota_resolucion, creado, editado, mazo, tags, note_type, anverso";
+
+/// Último plan (id, estado) por comentario.
+fn ultimos_planes(db: &Connection) -> std::collections::HashMap<i64, (i64, String)> {
+    let mut m = std::collections::HashMap::new();
+    if let Ok(mut st) = db.prepare("select id, comentario_ids, estado from planes order by id") {
+        if let Ok(it) = st.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))) {
+            for (pid, ids, est) in it.flatten() {
+                for c in ids_de(&ids) {
+                    m.insert(c, (pid, est.clone()));
+                }
+            }
+        }
+    }
+    m
+}
+
+pub async fn lista_handler(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    let rt = match auth(&state, &headers) { Ok(r) => r, Err(e) => return e };
+    let db = match abrir_db(&rt) { Ok(d) => d, Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()) };
+    let ia = ultimos_planes(&db);
+    let mut stmt = match db.prepare(&format!("select {COLS} from comentarios order by id desc")) { Ok(s) => s, Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()) };
+    let items: Vec<Value> = stmt.query_map([], fila_json).map(|it| it.filter_map(|r| r.ok()).collect()).unwrap_or_default();
+    let items: Vec<Value> = items.into_iter().map(|mut it| {
+        let id = it["id"].as_i64().unwrap_or(0);
+        it["ia"] = ia.get(&id).map(|(p, e)| json!({"plan": p, "estado": e})).unwrap_or(Value::Null);
+        it["anverso"] = json!(it["anverso"].as_str().unwrap_or("").chars().take(160).collect::<String>());
+        it
+    }).collect();
+    let mut cont = json!({"abierto":0,"resuelto":0,"descartado":0,"plan":0,"todos":items.len()});
+    for it in &items {
+        let e = it["estado"].as_str().unwrap_or("abierto").to_string();
+        cont[&e] = json!(cont[&e].as_i64().unwrap_or(0) + 1);
+        if it["ia"]["estado"] == "listo" { cont["plan"] = json!(cont["plan"].as_i64().unwrap_or(0) + 1); }
+    }
+    Json(json!({ "items": items, "contadores": cont })).into_response()
+}
+
+pub async fn detalle_handler(State(state): State<Arc<AppState>>, headers: HeaderMap, Path(id): Path<i64>) -> Response {
+    let rt = match auth(&state, &headers) { Ok(r) => r, Err(e) => return e };
+    let (com, hermanos, planes) = {
+        let db = match abrir_db(&rt) { Ok(d) => d, Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()) };
+        let com: Value = match db.query_row(&format!("select {COLS} from comentarios where id = ?1"), params![id], fila_json) { Ok(c) => c, Err(_) => return err(StatusCode::NOT_FOUND, "Comentario inexistente") };
+        let nid = com["note_id"].as_i64().unwrap_or(0);
+        let ia = ultimos_planes(&db);
+        let mut st = db.prepare(&format!("select {COLS} from comentarios where note_id = ?1 and id != ?2 order by id desc")).unwrap();
+        let hermanos: Vec<Value> = st.query_map(params![nid, id], fila_json).map(|it| it.filter_map(|r| r.ok()).collect()).unwrap_or_default();
+        let hermanos: Vec<Value> = hermanos.into_iter().map(|mut h| { let hid = h["id"].as_i64().unwrap_or(0); h["ia"] = ia.get(&hid).map(|(p, e)| json!({"plan": p, "estado": e})).unwrap_or(Value::Null); h }).collect();
+        let mut sp = db.prepare("select id, comentario_ids, estado, entendi, plan_json, resultado_json, segundos, usd, modelo, error, creado, indicacion from planes order by id desc").unwrap();
+        let planes: Vec<Value> = sp.query_map([], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, json!({
+                "id": r.get::<_, i64>(0)?, "estado": r.get::<_, String>(2)?, "entendi": r.get::<_, String>(3)?,
+                "plan": serde_json::from_str::<Value>(&r.get::<_, String>(4)?).unwrap_or(Value::Null),
+                "resultado": serde_json::from_str::<Value>(&r.get::<_, String>(5)?).unwrap_or(Value::Null),
+                "segundos": r.get::<_, f64>(6)?, "usd": r.get::<_, f64>(7)?, "modelo": r.get::<_, String>(8)?,
+                "error": r.get::<_, String>(9)?, "creado": r.get::<_, i64>(10)?, "indicacion": r.get::<_, String>(11)? })))
+        }).map(|it| it.filter_map(|r| r.ok()).filter(|(_, ids, _)| ids_de(ids).contains(&id)).map(|(_, _, v)| v).take(8).collect()).unwrap_or_default();
+        (com, hermanos, planes)
+    };
+    let nid = com["note_id"].as_i64().unwrap_or(0);
+    let mut cache = Vec::new();
+    let nota = match nota_ctx(&state, &rt, nid, &mut cache).await {
+        Ok(n) => json!({
+            "existe": true, "nid": n.nid, "modelo": n.modelo, "formato": n.formato, "ankihub": n.ankihub, "mazo": n.mazo, "tags": n.tags,
+            "campos": n.campos.iter().filter(|(k, v)| k != "One by one" && k != "ankihub_id" && !v.trim().is_empty()).map(|(k, v)| json!({"nombre": k, "html": v})).collect::<Vec<_>>(),
+            "cartas": n.cartas.iter().map(|c| json!({"ord": c.ord, "suspendida": c.suspendida, "nueva": c.nueva, "intervalo": c.intervalo, "lapsos": c.lapsos})).collect::<Vec<_>>(),
+        }),
+        Err(_) => json!({ "existe": false }),
+    };
+    Json(json!({ "comentario": com, "nota": nota, "hermanos": hermanos, "planes": planes })).into_response()
+}
+
+#[derive(Deserialize)]
+pub struct Cambio {
+    pub texto: Option<String>,
+    pub etiqueta: Option<String>,
+    pub estado: Option<String>,
+}
+
+pub async fn editar_handler(State(state): State<Arc<AppState>>, headers: HeaderMap, Path(id): Path<i64>, Json(c): Json<Cambio>) -> Response {
+    let rt = match auth(&state, &headers) { Ok(r) => r, Err(e) => return e };
+    let db = match abrir_db(&rt) { Ok(d) => d, Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()) };
+    let ahora = now_secs();
+    if let Some(t) = &c.texto {
+        if t.trim().is_empty() { return err(StatusCode::BAD_REQUEST, "El comentario no puede quedar vacío"); }
+        let _ = db.execute("update comentarios set texto = ?2, editado = ?3 where id = ?1", params![id, t.trim(), ahora]);
+    }
+    if let Some(e) = &c.etiqueta {
+        let _ = db.execute("update comentarios set etiqueta = ?2, editado = ?3 where id = ?1", params![id, e, ahora]);
+    }
+    if let Some(e) = &c.estado {
+        if !["abierto", "resuelto", "descartado"].contains(&e.as_str()) { return err(StatusCode::BAD_REQUEST, "Estado inválido"); }
+        let por = if e == "resuelto" { "manual" } else { "" };
+        let _ = db.execute("update comentarios set estado = ?2, resuelto_por = ?3, editado = ?4 where id = ?1", params![id, e, por, ahora]);
+    }
+    Json(json!({ "ok": true })).into_response()
+}
+
+pub async fn borrar_handler(State(state): State<Arc<AppState>>, headers: HeaderMap, Path(id): Path<i64>) -> Response {
+    let rt = match auth(&state, &headers) { Ok(r) => r, Err(e) => return e };
+    match abrir_db(&rt).and_then(|db| db.execute("delete from comentarios where id = ?1", params![id])) {
+        Ok(_) => Json(json!({ "ok": true })).into_response(),
+        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
 pub async fn descartar_handler(State(state): State<Arc<AppState>>, headers: HeaderMap, Path(plan_id): Path<i64>) -> Response {
     let rt = match auth(&state, &headers) { Ok(r) => r, Err(e) => return e };
     match abrir_db(&rt).and_then(|db| db.execute("update planes set estado = 'descartado' where id = ?1 and estado = 'listo'", params![plan_id])) {
@@ -864,7 +1022,7 @@ mod tests {
         NotaCtx {
             nid, modelo: "AnKing".into(), formato: formato.into(),
             campos: campos.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect(),
-            ankihub, cartas: vec![CartaCtx { cid: nid * 10, ord: 1, suspendida: false }, CartaCtx { cid: nid * 10 + 1, ord: 2, suspendida: false }],
+            ankihub, cartas: vec![CartaCtx { cid: nid * 10, ord: 1, ..Default::default() }, CartaCtx { cid: nid * 10 + 1, ord: 2, ..Default::default() }],
             ..Default::default()
         }
     }

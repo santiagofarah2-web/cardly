@@ -921,6 +921,14 @@
   let comentariosOpen = $state(false);
 
   function onWindowKeydown(e: KeyboardEvent) {
+    if (e.key === "C" && e.shiftKey && !e.metaKey && !e.ctrlKey && !e.altKey && !store.hasOpenModal) {
+      const t = (e.target as HTMLElement | null)?.tagName;
+      if (t !== "INPUT" && t !== "TEXTAREA" && t !== "SELECT") {
+        e.preventDefault();
+        store.comentariosPanelOpen = true;
+        return;
+      }
+    }
     if (!comentariosOpen && card && !e.metaKey && !e.ctrlKey && !e.altKey && e.key === "c" && !store.hasOpenModal) {
       const t = (e.target as HTMLElement | null)?.tagName;
       if (t !== "INPUT" && t !== "TEXTAREA" && t !== "SELECT") {

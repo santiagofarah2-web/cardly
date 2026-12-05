@@ -1,12 +1,17 @@
 <script lang="ts">
   import { onMount } from "svelte";
   import { store } from "../lib/store.svelte";
+  import { cargarConfig, elegirModelo, modeloElegido, type JitterConfig } from "../lib/jitter";
 
   type Aj = { modelo: string; esfuerzo: string; tope_usd_dia: number; gastado_24h: number; planes_24h: number; clave: boolean };
   let aj = $state<Aj | null>(null);
   let error = $state("");
+  let jit = $state<JitterConfig | null>(null);
+  let modeloJ = $state("");
 
   onMount(async () => {
+    jit = await cargarConfig(true);
+    if (jit) modeloJ = jit.modelos.some((m) => m.id === modeloElegido()) ? modeloElegido()! : jit.defecto;
     try {
       const r = await fetch("/api/comentarios/ajustes");
       const j = await r.json();
@@ -36,6 +41,20 @@
       </dl>
       <p class="dim">Modelo, esfuerzo y tope se cambian en las variables de Railway (sin tocar código). Atajo en el repaso: C.</p>
     {/if}
+    {#if jit}
+      <h4>Jitter</h4>
+      <dl>
+        <dt>Modelo</dt>
+        <dd>
+          <select bind:value={modeloJ} onchange={() => elegirModelo(modeloJ)}>
+            {#each jit.modelos as m}<option value={m.id}>{m.label}</option>{/each}
+          </select>
+        </dd>
+        <dt>Esfuerzo</dt><dd>{jit.esfuerzo}</dd>
+        <dt>Gasto 24 h</dt><dd>US$ {jit.gastado_24h.toFixed(3)} de {jit.tope_usd_dia.toFixed(2)} · {jit.variantes_24h} variante(s)</dd>
+      </dl>
+      <p class="dim">Se activa por mazo con el botón «Jitter» del repaso. Cambiar de modelo no requiere reiniciar nada; las variantes se guardan por carta y modelo.</p>
+    {/if}
     <div class="row"><button class="anki-btn primary" onclick={cerrar}>Cerrar</button></div>
   </div>
 </div>
@@ -49,5 +68,6 @@
   dd { margin: 0; }
   .dim { opacity: 0.65; font-size: 0.9em; margin: 0; }
   .err { color: #c33; }
+  select { padding: 4px 8px; border: 1px solid #8884; border-radius: 6px; background: transparent; color: inherit; font: inherit; }
   .row { display: flex; justify-content: flex-end; }
 </style>

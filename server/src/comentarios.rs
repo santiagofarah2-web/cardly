@@ -64,15 +64,15 @@ const PROMPT_PLAN: &str = include_str!("../prompts/comentarios-plan-v1.md");
 const VECINAS: usize = 60;
 const TIPOS: [&str; 4] = ["editar", "crear", "suspender", "reactivar"];
 
-fn err(status: StatusCode, msg: impl Into<String>) -> Response {
+pub(crate) fn err(status: StatusCode, msg: impl Into<String>) -> Response {
     (status, Json(json!({ "error": msg.into() }))).into_response()
 }
 
-fn now_secs() -> i64 {
+pub(crate) fn now_secs() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() as i64
 }
 
-fn auth(state: &AppState, headers: &HeaderMap) -> Result<Arc<UserRuntime>, Response> {
+pub(crate) fn auth(state: &AppState, headers: &HeaderMap) -> Result<Arc<UserRuntime>, Response> {
     let Some(claims) = authenticate_request(state, headers) else {
         return Err(err(StatusCode::UNAUTHORIZED, "Authentication required"));
     };
@@ -230,7 +230,7 @@ pub struct Ctx {
     pub basic: Option<TipoCtx>,
 }
 
-async fn rpc<M: Message + Default>(
+pub(crate) async fn rpc<M: Message + Default>(
     state: &AppState,
     rt: &Arc<UserRuntime>,
     metodo: &str,
@@ -242,7 +242,7 @@ async fn rpc<M: Message + Default>(
     M::decode(out.as_slice()).map_err(|e| format!("{metodo}: {e}"))
 }
 
-async fn nota_ctx(state: &AppState, rt: &Arc<UserRuntime>, nid: i64, ntcache: &mut Vec<(i64, Notetype)>) -> Result<NotaCtx, String> {
+pub(crate) async fn nota_ctx(state: &AppState, rt: &Arc<UserRuntime>, nid: i64, ntcache: &mut Vec<(i64, Notetype)>) -> Result<NotaCtx, String> {
     let nota: Note = rpc(state, rt, "getNote", NoteId { nid }).await?;
     if !ntcache.iter().any(|(id, _)| *id == nota.notetype_id) {
         let nt: Notetype = rpc(state, rt, "getNotetype", NotetypeId { ntid: nota.notetype_id }).await?;

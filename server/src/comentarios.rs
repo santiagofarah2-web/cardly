@@ -10,6 +10,9 @@
 //! - El modelo no es de fiar: `validar` descarta o bloquea lo que no corresponde.
 //! - Notas con `ankihub_id` no se editan; suspender, nunca borrar; nunca se aprietan botones.
 //!
+//! Límite conocido: si se deshace el plan con Cmd+Z en Cardly, el plan sigue marcado «aplicado» y los
+//! comentarios «resueltos» (no se detecta el deshacer).
+//!
 //! La clave de OpenRouter vive en `OPENROUTER_API_KEY` (variable del servidor). El modelo y el
 //! esfuerzo en `CARDLY_COMENTARIOS_MODELO` y `CARDLY_COMENTARIOS_ESFUERZO`.
 
@@ -661,6 +664,15 @@ pub async fn plan_handler(State(state): State<Arc<AppState>>, headers: HeaderMap
     if comentarios.is_empty() {
         return err(StatusCode::BAD_REQUEST, "Esa nota no tiene comentarios abiertos");
     }
+    let tope: f64 = std::env::var("CARDLY_COMENTARIOS_TOPE_USD_DIA").ok().and_then(|v| v.parse().ok()).unwrap_or(1.0);
+    if let Ok(db) = abrir_db(&rt) {
+        let gastado: f64 = db
+            .query_row("select coalesce(sum(usd),0) from planes where creado > ?1", params![now_secs() - 86400], |r| r.get(0))
+            .unwrap_or(0.0);
+        if gastado >= tope {
+            return err(StatusCode::TOO_MANY_REQUESTS, format!("Tope diario de gasto alcanzado (US$ {gastado:.2} de {tope:.2} en 24 h). Se reinicia solo."));
+        }
+    }
     let t0 = Instant::now();
     let mut cache: Vec<(i64, Notetype)> = Vec::new();
     let nota = match nota_ctx(&state, &rt, req.note_id, &mut cache).await { Ok(n) => n, Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e) };
@@ -730,22 +742,35 @@ pub async fn aplicar_handler(State(state): State<Arc<AppState>>, headers: Header
     if acciones.is_empty() {
         return err(StatusCode::BAD_REQUEST, "No hay acciones aprobadas para aplicar");
     }
+    // Reserva el plan: dos clics no aplican dos veces.
+    {
+        let tomado = abrir_db(&rt).and_then(|db| db.execute("update planes set estado = 'aplicando' where id = ?1 and estado = 'listo'", params![plan_id]));
+        if !matches!(tomado, Ok(1)) {
+            return err(StatusCode::CONFLICT, "El plan ya se está aplicando o ya no está listo");
+        }
+    }
+    let liberar = |rt: &Arc<UserRuntime>| {
+        if let Ok(db) = abrir_db(rt) {
+            let _ = db.execute("update planes set estado = 'listo' where id = ?1 and estado = 'aplicando'", params![plan_id]);
+        }
+    };
     // 1. La nota no cambió desde que se generó el plan.
     for a in acciones.iter().filter(|a| a["tipo"] == "editar") {
         let nid = a["nid"].as_i64().unwrap_or(0);
-        let nota: Note = match rpc(&state, &rt, "getNote", NoteId { nid }).await { Ok(n) => n, Err(_) => return err(StatusCode::CONFLICT, format!("La nota nid:{nid} ya no existe")) };
+        let nota: Note = match rpc(&state, &rt, "getNote", NoteId { nid }).await { Ok(n) => n, Err(_) => { liberar(&rt); return err(StatusCode::CONFLICT, format!("La nota nid:{nid} ya no existe")); } };
         for c in a["campos"].as_array().cloned().unwrap_or_default() {
             let campo = c["campo"].as_str().unwrap_or("");
             let esperado = ctx.nota.campos.iter().find(|(n, _)| n == campo).map(|(_, v)| v.clone()).unwrap_or_default();
             let idx = ctx.nota.campos.iter().position(|(n, _)| n == campo);
             let actual = idx.and_then(|i| nota.fields.get(i).cloned()).unwrap_or_default();
             if actual != esperado {
+                liberar(&rt);
                 return err(StatusCode::CONFLICT, format!("«{campo}» de nid:{nid} cambió desde que se generó el plan: pide otra versión"));
             }
         }
     }
     // 2. Todo bajo una sola entrada de deshacer; si algo falla, se deshace lo hecho.
-    let pos: generic::UInt32 = match rpc(&state, &rt, "addCustomUndoEntry", generic::String { val: "Aplicar plan de comentario".into() }).await { Ok(p) => p, Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e) };
+    let pos: generic::UInt32 = match rpc(&state, &rt, "addCustomUndoEntry", generic::String { val: "Aplicar plan de comentario".into() }).await { Ok(p) => p, Err(e) => { liberar(&rt); return err(StatusCode::INTERNAL_SERVER_ERROR, e); } };
     let mut pasos: Vec<Value> = Vec::new();
     let mut fallo: Option<String> = None;
     for a in &acciones {
@@ -757,6 +782,7 @@ pub async fn aplicar_handler(State(state): State<Arc<AppState>>, headers: Header
     let _ = call_rslib_method(&state, &rt, "mergeUndoEntries", pos.encode_to_vec()).await;
     if let Some(e) = fallo {
         let _ = call_rslib_method(&state, &rt, "undo", generic::Empty {}.encode_to_vec()).await;
+        liberar(&rt);
         return err(StatusCode::INTERNAL_SERVER_ERROR, format!("Falló a la mitad y se deshizo todo: {e}"));
     }
     let resultado = json!({ "ts": now_secs(), "pasos": pasos });

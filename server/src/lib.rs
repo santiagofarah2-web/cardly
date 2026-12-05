@@ -9,6 +9,7 @@ pub mod demo;
 pub mod files;
 pub mod media;
 pub mod plugins;
+pub mod puente;
 pub mod rpc;
 pub mod static_assets;
 pub mod stats;
@@ -162,6 +163,19 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             put(plugins::put_plugin_state_handler)
                 .layer(DefaultBodyLimit::max(plugins::MAX_PLUGIN_BYTES + 64 * 1024)),
         )
+        // Puente con Anki de escritorio (bearer CARDLY_PUENTE_TOKEN, ver puente.rs)
+        .route("/api/puente/estado", get(puente::estado_handler))
+        .route("/api/puente/respaldo", post(puente::respaldo_handler))
+        .route(
+            "/api/puente/subir-paquete",
+            post(puente::subir_paquete_handler).layer(DefaultBodyLimit::max(max_upload)),
+        )
+        .route(
+            "/api/puente/aplicar",
+            post(puente::aplicar_handler).layer(DefaultBodyLimit::max(64 * 1024 * 1024)),
+        )
+        .route("/api/puente/cambios", post(puente::cambios_handler))
+        .route("/api/puente/exportar-notas", post(puente::exportar_notas_handler))
         // Upstream Anki protobuf-over-HTTP RPC bridge + injected web bridge script/theme
         .route(
             "/_anki/cardly-bridge.js",

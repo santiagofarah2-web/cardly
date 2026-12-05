@@ -468,7 +468,7 @@ async fn handle_import_csv(
     }
 }
 
-async fn handle_import_apkg(
+pub(crate) async fn handle_import_apkg(
     state: &AppState,
     runtime: &Arc<UserRuntime>,
     body: &[u8],

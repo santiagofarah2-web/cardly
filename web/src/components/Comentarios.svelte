@@ -160,6 +160,17 @@
     return out;
   }
 
+  function vista(html: string): string {
+    const dark = store.isDark;
+    return `<!doctype html><meta charset="utf-8"><base href="${window.location.origin}/"><style>body{margin:0;padding:8px 10px;font:15px/1.45 system-ui,sans-serif;color:${dark ? "#eee" : "#222"};background:transparent}img{max-width:100%}table{border-collapse:collapse}td,th{border:1px solid #8886;padding:3px 6px}ol,ul{margin:4px 0;padding-left:22px}</style>${html}`;
+  }
+
+  function ajustar(e: Event) {
+    const f = e.currentTarget as HTMLIFrameElement;
+    const h = f.contentDocument?.documentElement?.scrollHeight;
+    if (h) f.style.height = Math.min(h + 4, 360) + "px";
+  }
+
   const TITULO: Record<string, string> = { editar: "Editar nota", crear: "Crear nota", suspender: "Suspender", reactivar: "Reactivar" };
 
   function onKey(e: KeyboardEvent) {
@@ -216,13 +227,26 @@
             {#each a.campos ?? [] as c}
               <div class="campo">
                 <div class="dim">{c.campo}</div>
-                <div class="diff">
+                <div class="lado" class:solo={c.antes === undefined}>
                   {#if c.antes !== undefined}
-                    {#each diff(c.antes, c.despues) as t}<span class={t.k === "-" ? "del" : t.k === "+" ? "add" : ""}>{t.t}</span>{/each}
-                  {:else}
-                    <span class="add">{c.despues}</span>
+                    <div class="col">
+                      <div class="etq">Antes</div>
+                      <iframe title="antes" sandbox="allow-same-origin" srcdoc={vista(c.antes)} onload={ajustar}></iframe>
+                    </div>
                   {/if}
+                  <div class="col">
+                    <div class="etq">{c.antes === undefined ? "Nueva" : "Después"}</div>
+                    <iframe title="después" sandbox="allow-same-origin" srcdoc={vista(c.despues)} onload={ajustar}></iframe>
+                  </div>
                 </div>
+                {#if c.antes !== undefined}
+                  <details>
+                    <summary class="dim">Ver cambios en el HTML</summary>
+                    <div class="diff">
+                      {#each diff(c.antes, c.despues) as t}<span class={t.k === "-" ? "del" : t.k === "+" ? "add" : ""}>{t.t}</span>{/each}
+                    </div>
+                  </details>
+                {/if}
               </div>
             {/each}
             {#if a.texto}<div class="diff dim">{a.texto}</div>{/if}
@@ -257,5 +281,15 @@
   .diff { white-space: pre-wrap; word-break: break-word; font-family: ui-monospace, monospace; font-size: 0.85em; background: #8881; padding: 6px; border-radius: 6px; }
   .add { background: #2a52; }
   .del { background: #c332; text-decoration: line-through; }
+  .campo { display: flex; flex-direction: column; gap: 4px; }
+  .lado { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+  .lado.solo { grid-template-columns: 1fr; }
+  .col { min-width: 0; }
+  .etq { font-size: 0.75em; text-transform: uppercase; letter-spacing: 0.05em; opacity: 0.6; margin-bottom: 2px; }
+  iframe { width: 100%; height: 80px; border: 1px solid #8884; border-radius: 6px; background: #8881; display: block; }
+  .col:last-child iframe { border-color: #2a58; background: #2a51; }
+  details { margin-top: 2px; }
+  summary { cursor: pointer; font-size: 0.85em; }
+  @media (max-width: 640px) { .lado { grid-template-columns: 1fr; } }
   .primary { font-weight: 600; }
 </style>

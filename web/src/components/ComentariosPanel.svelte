@@ -421,12 +421,12 @@
 </div>
 
 <style>
-  .panel { position: fixed; inset: 0; z-index: 1000; background: var(--bg, #fff); color: var(--fg, #222); display: flex; flex-direction: column; }
+  .panel { position: fixed; inset: 0; z-index: 1000; background: var(--canvas-elevated, #fff); color: var(--fg, #222); display: flex; flex-direction: column; }
   .top { display: flex; align-items: center; gap: 12px; padding: 10px 14px; border-bottom: 1px solid #8883; flex-wrap: wrap; }
   .marca { font-weight: 700; font-size: 1.1em; }
   .seg { display: flex; gap: 2px; background: #8882; border-radius: 8px; padding: 2px; }
   .seg button, .agrupar button { border: 0; background: transparent; color: inherit; padding: 4px 10px; border-radius: 6px; cursor: pointer; font: inherit; }
-  .seg button.on, .agrupar button.on { background: var(--bg, #fff); box-shadow: 0 1px 3px #0003; font-weight: 600; }
+  .seg button.on, .agrupar button.on { background: var(--canvas-elevated, #fff); box-shadow: 0 1px 3px #0003; font-weight: 600; }
   .n { opacity: 0.6; font-size: 0.85em; }
   .buscar { flex: 1; min-width: 160px; max-width: 360px; padding: 6px 10px; border: 1px solid #8884; border-radius: 8px; background: transparent; color: inherit; font: inherit; }
   .esp { flex: 1; }

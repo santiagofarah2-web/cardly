@@ -2,10 +2,19 @@
 
 const K_DECKS = "cardly_jitter_decks";
 const K_MODELO = "cardly_jitter_modelo";
+const K_MODO = "cardly_jitter_modo";
 
-export type Variante = { pregunta: string; respuesta: string; modelo: string; cache: boolean };
+export type Modo = "jitter" | "eunacom" | "gatillo";
+export const MODOS_POR_DEFECTO: { id: Modo; label: string }[] = [
+  { id: "jitter", label: "Jitter" },
+  { id: "eunacom", label: "EUNACOM" },
+  { id: "gatillo", label: "Gatillo" },
+];
+
+export type Variante = { pregunta: string; respuesta: string; modelo: string; modo: Modo; cache: boolean };
 export type JitterConfig = {
   modelos: { id: string; label: string }[];
+  modos?: { id: Modo; label: string }[];
   defecto: string;
   esfuerzo: string;
   tope_usd_dia: number;
@@ -42,6 +51,15 @@ export function elegirModelo(id: string) {
   localStorage.setItem(K_MODELO, id);
 }
 
+export function modoElegido(): Modo {
+  const m = localStorage.getItem(K_MODO);
+  return m === "eunacom" || m === "gatillo" ? m : "jitter";
+}
+
+export function elegirModo(m: Modo) {
+  localStorage.setItem(K_MODO, m);
+}
+
 let configCache: JitterConfig | null = null;
 
 export async function cargarConfig(forzar = false): Promise<JitterConfig | null> {
@@ -75,7 +93,7 @@ export async function pedirVariante(cardId: number, timeoutMs = 45000): Promise<
     const r = await fetch("/api/jitter/variante", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ card_id: cardId, modelo }),
+      body: JSON.stringify({ card_id: cardId, modelo, modo: modoElegido() }),
       signal: ctl.signal,
     });
     const j = await r.json().catch(() => ({}));
@@ -97,7 +115,7 @@ export async function precargar(cardIds: number[]) {
     await fetch("/api/jitter/precarga", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ card_ids: cardIds, modelo }),
+      body: JSON.stringify({ card_ids: cardIds, modelo, modo: modoElegido() }),
     });
   } catch {
     // la precarga es solo una mejora

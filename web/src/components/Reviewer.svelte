@@ -37,7 +37,10 @@
   import { store } from "../lib/store.svelte";
   import Icon from "./Icon.svelte";
   import Comentarios from "./Comentarios.svelte";
-  import { alternarJitterEn, jitterActivoEn, pedirVariante, precargar, type Variante } from "../lib/jitter";
+  import {
+    alternarJitterEn, cargarConfig, elegirModelo, elegirModo, jitterActivoEn, modeloElegido, modoElegido,
+    MODOS_POR_DEFECTO, pedirVariante, precargar, type JitterConfig, type Modo, type Variante,
+  } from "../lib/jitter";
 
   const FLAG_NAMES = ["No Flag", "Red", "Orange", "Green", "Blue", "Pink", "Turquoise", "Purple"];
   const FLAG_COLORS = [
@@ -67,6 +70,10 @@
   let jitterOriginal = $state(false);
   let jitterBusy = $state(false);
   let jitterAvisado = false;
+  let jitterElegida: number | null = null;
+  let jitterCfg = $state<JitterConfig | null>(null);
+  let jitterModo = $state<Modo>(modoElegido());
+  let jitterModelo = $state("");
   let jitterUltimaCarta = 0;
   let frameCss = "";
   let frameBodyClass = "";
@@ -133,6 +140,17 @@
 <link rel="stylesheet" href="/_anki/css/reviewer.css">
 <style>
 .aj-sep{margin:1.4rem 0;border:0;border-top:1px solid rgba(128,128,128,.4)}.aj-enunciado{margin-bottom:.4rem}
+.aj-rotulo{font-size:.75em;text-transform:uppercase;letter-spacing:.08em;opacity:.6;margin-bottom:.4rem}
+.aj-alts{list-style:none;padding:0;margin:.8rem 0;text-align:left}
+.aj-alt{display:flex;gap:.6rem;padding:.5rem .7rem;margin:.3rem 0;border:1px solid rgba(128,128,128,.4);border-radius:8px;cursor:pointer}
+.aj-alt:hover{background:rgba(128,128,128,.12)}
+.aj-letra{font-weight:700;min-width:1.2em}
+.aj-elegida{outline:2px solid #48f}
+.aj-ok{background:rgba(40,170,90,.22);border-color:#2a6}
+.aj-mal{background:rgba(220,60,60,.2);border-color:#c33}
+.aj-btn{border:1px solid rgba(128,128,128,.5);background:transparent;color:inherit;border-radius:8px;padding:.3rem .8rem;cursor:pointer}
+.aj-pista{margin-top:.6rem;padding:.5rem .8rem;border-left:3px solid #e90;text-align:left}
+.aj-justificacion{margin-top:1rem;padding:.6rem .9rem;background:rgba(128,128,128,.12);border-radius:8px;text-align:left;font-size:.92em}
   html, body { margin: 0; padding: 16px 20px; min-height: 100%; box-sizing: border-box; overflow-x: hidden; word-wrap: break-word; -webkit-user-select: text; user-select: text; }
   .card { margin: 0 auto; max-width: 900px; }
   .card img, .card video, .card svg { max-width: 100%; height: auto; }
@@ -580,9 +598,34 @@
     });
   }
 
+  /** EUNACOM: pinta en rojo la alternativa que elegiste si no era la correcta (no aprieta ningún botón). */
+  function marcarElegida(html: string): string {
+    if (jitterElegida === null || !html.includes("aj-alts")) return html;
+    const doc = new DOMParser().parseFromString(`<div>${html}</div>`, "text/html");
+    const li = doc.querySelector(`li[data-i="${jitterElegida}"]`);
+    if (li && !li.classList.contains("aj-ok")) li.classList.add("aj-mal");
+    return doc.body.firstElementChild?.innerHTML ?? html;
+  }
+
+  async function cambiarModoModelo() {
+    elegirModo(jitterModo);
+    if (jitterModelo) elegirModelo(jitterModelo);
+    jitterAvisado = false;
+    if (phase === "question" && jitterOn) await showQuestionSide();
+  }
+
+  $effect(() => {
+    if (jitterOn && !jitterCfg) {
+      void cargarConfig().then((c) => {
+        jitterCfg = c;
+        if (c) jitterModelo = c.modelos.some((m) => m.id === modeloElegido()) ? modeloElegido()! : c.defecto;
+      });
+    }
+  });
+
   function respuestaHtml(): string {
     const css = `<style>${rendered?.css ?? ""}</style>`;
-    if (jitterVar && !jitterOriginal) return `${css}${jitterVar.respuesta}<hr class="aj-sep">${aFinalHtml}`;
+    if (jitterVar && !jitterOriginal) return `${css}${marcarElegida(jitterVar.respuesta)}<hr class="aj-sep">${aFinalHtml}`;
     return `${css}${aFinalHtml}`;
   }
 
@@ -608,6 +651,7 @@
       jitterOriginal = false;
     }
     jitterVar = null;
+    jitterElegida = null;
     jitterOn = jitterActivoEn(Number(card.originalDeckId || card.deckId));
 
     if (jitterOn) {
@@ -1031,6 +1075,8 @@
       } else if (cmd.startsWith("play:")) {
         playClickedAv(cmd);
       }
+    } else if (ev.data.type === "cardly:jitter-elegida") {
+      jitterElegida = Number(ev.data.i);
     } else if (ev.data.type === "cardly:reviewer-key") {
       handleShortcut(ev.data);
     }
@@ -1105,6 +1151,16 @@
       >
         Jitter {jitterOn ? "●" : "○"}
       </button>
+      {#if jitterOn}
+        <select class="jitter-sel" title="Modo (prompt)" bind:value={jitterModo} onchange={cambiarModoModelo}>
+          {#each jitterCfg?.modos ?? MODOS_POR_DEFECTO as m}<option value={m.id}>{m.label}</option>{/each}
+        </select>
+        {#if jitterCfg}
+          <select class="jitter-sel" title="Modelo" bind:value={jitterModelo} onchange={cambiarModoModelo}>
+            {#each jitterCfg.modelos as m}<option value={m.id}>{m.label}</option>{/each}
+          </select>
+        {/if}
+      {/if}
       {#if jitterVar}
         <button class="anki-btn" title="Alternar entre la variante y la carta original" onclick={alternarOriginal}>
           {jitterOriginal ? "Ver variante" : "Ver original"}
@@ -1300,6 +1356,7 @@
 
 <style>
   .jitter-on { font-weight: 600; }
+  .jitter-sel { background: transparent; color: inherit; border: 1px solid var(--border, #8886); border-radius: 6px; padding: 3px 6px; font: inherit; font-size: 0.85em; max-width: 9.5rem; }
   .jitter-espera { opacity: 0.6; font-size: 0.85em; align-self: center; }
   .reviewer-screen {
     flex: 1;

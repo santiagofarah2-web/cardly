@@ -1,6 +1,6 @@
 // Jitter: ajustes locales y llamadas al servidor. La clave de OpenRouter nunca llega al navegador.
 
-const K_DECKS = "cardly_jitter_decks";
+const K_ACTIVO = "cardly_jitter_activo";
 const K_MODELO = "cardly_jitter_modelo";
 const K_MODO = "cardly_jitter_modo";
 
@@ -22,25 +22,15 @@ export type JitterConfig = {
   variantes_24h: number;
 };
 
-function leerDecks(): number[] {
-  try {
-    const v = JSON.parse(localStorage.getItem(K_DECKS) ?? "[]");
-    return Array.isArray(v) ? v.map(Number) : [];
-  } catch {
-    return [];
-  }
+/** Jitter encendido: global, se queda así hasta que se apague. */
+export function jitterActivo(): boolean {
+  return localStorage.getItem(K_ACTIVO) === "1";
 }
 
-export function jitterActivoEn(deckId: number): boolean {
-  return leerDecks().includes(Number(deckId));
-}
-
-export function alternarJitterEn(deckId: number): boolean {
-  const id = Number(deckId);
-  const ids = leerDecks();
-  const nuevo = ids.includes(id) ? ids.filter((x) => x !== id) : [...ids, id];
-  localStorage.setItem(K_DECKS, JSON.stringify(nuevo));
-  return nuevo.includes(id);
+export function alternarJitter(): boolean {
+  const nuevo = !jitterActivo();
+  localStorage.setItem(K_ACTIVO, nuevo ? "1" : "0");
+  return nuevo;
 }
 
 export function modeloElegido(): string | null {

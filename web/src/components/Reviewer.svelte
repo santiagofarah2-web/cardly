@@ -38,7 +38,7 @@
   import Icon from "./Icon.svelte";
   import Comentarios from "./Comentarios.svelte";
   import {
-    alternarJitterEn, cargarConfig, elegirModelo, elegirModo, jitterActivoEn, modeloElegido, modoElegido,
+    alternarJitter, cargarConfig, elegirModelo, elegirModo, jitterActivo, modeloElegido, modoElegido,
     MODOS_POR_DEFECTO, pedirVariante, precargar, type JitterConfig, type Modo, type Variante,
   } from "../lib/jitter";
 
@@ -65,7 +65,7 @@
   let answerHtml = $state<string>("");
 
   // Jitter: variante de la pregunta generada en el servidor. La nota nunca se toca.
-  let jitterOn = $state(false);
+  let jitterOn = $state(jitterActivo());
   let jitterVar = $state<Variante | null>(null);
   let jitterOriginal = $state(false);
   let jitterBusy = $state(false);
@@ -623,6 +623,17 @@
     }
   });
 
+  // Con Jitter encendido el fondo de la carta se tiñe de rosado, para que se note.
+  $effect(() => {
+    const on = jitterOn;
+    const dark = store.isDark;
+    runInCardFrame((win) => {
+      const color = on ? (dark ? "#3b2330" : "#fde9f0") : "";
+      win.document.documentElement.style.background = color;
+      win.document.body.style.background = color;
+    });
+  });
+
   function respuestaHtml(): string {
     const css = `<style>${rendered?.css ?? ""}</style>`;
     if (jitterVar && !jitterOriginal) return `${css}${marcarElegida(jitterVar.respuesta)}<hr class="aj-sep">${aFinalHtml}`;
@@ -652,7 +663,7 @@
     }
     jitterVar = null;
     jitterElegida = null;
-    jitterOn = jitterActivoEn(Number(card.originalDeckId || card.deckId));
+    jitterOn = jitterActivo();
 
     if (jitterOn) {
       // Precarga de las próximas cartas en segundo plano (no espera).
@@ -709,8 +720,8 @@
 
   async function alternarJitterDeck() {
     if (!card) return;
-    const on = alternarJitterEn(Number(card.originalDeckId || card.deckId));
-    store.toast(on ? "Jitter activado en este mazo" : "Jitter desactivado en este mazo");
+    const on = alternarJitter();
+    store.toast(on ? "Jitter activado" : "Jitter desactivado");
     jitterAvisado = false;
     if (phase === "question") await showQuestionSide();
     else jitterOn = on;
@@ -1118,7 +1129,7 @@
   }}
 />
 
-<main class="reviewer-screen">
+<main class="reviewer-screen" class:jitter-tinte={jitterOn} class:jitter-tinte-oscuro={jitterOn && store.isDark}>
   <div class="card-stage">
     <iframe
       bind:this={iframeEl}
@@ -1145,7 +1156,7 @@
       <button
         class="anki-btn"
         class:jitter-on={jitterOn}
-        title="Jitter: variante de la pregunta con IA en este mazo"
+        title="Jitter: variante de la pregunta con IA (queda encendido hasta que lo apagues)"
         disabled={!card}
         onclick={alternarJitterDeck}
       >
@@ -1356,6 +1367,8 @@
 
 <style>
   .jitter-on { font-weight: 600; }
+  .reviewer-screen.jitter-tinte { background: #fde9f0; }
+  .reviewer-screen.jitter-tinte-oscuro { background: #3b2330; }
   .jitter-sel { background: transparent; color: inherit; border: 1px solid var(--border, #8886); border-radius: 6px; padding: 3px 6px; font: inherit; font-size: 0.85em; max-width: 9.5rem; }
   .jitter-espera { opacity: 0.6; font-size: 0.85em; align-self: center; }
   .reviewer-screen {

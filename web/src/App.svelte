@@ -14,6 +14,7 @@
   import AddonsModal from "./components/AddonsModal.svelte";
   import AiCardGeneratorModal from "./components/AiCardGeneratorModal.svelte";
   import IaAjustesModal from "./components/IaAjustesModal.svelte";
+  import ComentariosPanel from "./components/ComentariosPanel.svelte";
   import Browser from "./components/Browser.svelte";
   import CardPreviewerModal from "./components/CardPreviewerModal.svelte";
   import CardTemplatesModal from "./components/CardTemplatesModal.svelte";
@@ -553,6 +554,10 @@
 
   {#if store.aiGeneratorOpen}
     <AiCardGeneratorModal />
+  {/if}
+
+  {#if store.comentariosPanelOpen}
+    <ComentariosPanel />
   {/if}
 
   {#if store.iaAjustesOpen}

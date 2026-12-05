@@ -141,6 +141,7 @@ class CardlyStore {
   addCardsOpen = $state<boolean>(false);
   aiGeneratorOpen = $state<boolean>(false);
   iaAjustesOpen = $state<boolean>(false);
+  comentariosPanelOpen = $state<boolean>(false);
   editCurrent = $state<EditCurrentModalState>({ open: false, noteId: 0 });
   browser = $state<BrowserModalState>({ open: false, initialSearch: "" });
   statsOpen = $state<boolean>(false);
@@ -240,6 +241,7 @@ class CardlyStore {
       this.addCardsOpen ||
       this.aiGeneratorOpen ||
       this.iaAjustesOpen ||
+      this.comentariosPanelOpen ||
       this.editCurrent.open ||
       this.browser.open ||
       this.statsOpen ||

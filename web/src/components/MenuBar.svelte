@@ -156,6 +156,9 @@
           >
             <span>Manage Note Types...</span><span class="shortcut">Ctrl+Shift+N</span>
           </button>
+          <button class="context-menu-item" role="menuitem" onclick={() => run(() => (store.comentariosPanelOpen = true))}>
+            <span>Card Comments...</span><span class="shortcut">Shift+C</span>
+          </button>
           <button class="context-menu-item" role="menuitem" onclick={() => run(() => (store.iaAjustesOpen = true))}>
             <span>Cardly Settings (IA)...</span>
           </button>
@@ -305,6 +308,7 @@
         <button class="sheet-item" onclick={() => run(() => (store.emptyCardsOpen = true))}>Empty Cards...</button>
         <button class="sheet-item" onclick={() => run(() => (store.addonsOpen = true))}>Add-ons...</button>
         <button class="sheet-item" onclick={() => run(() => (store.manageNotetypesOpen = true))}>Manage Note Types...</button>
+        <button class="sheet-item" onclick={() => run(() => (store.comentariosPanelOpen = true))}>Card Comments...</button>
         <button class="sheet-item" onclick={() => run(() => (store.iaAjustesOpen = true))}>Cardly Settings (IA)...</button>
 
         <div class="sheet-sep"></div>

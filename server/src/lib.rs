@@ -170,6 +170,13 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             get(comentarios::listar_handler).post(comentarios::crear_handler),
         )
         .route("/api/comentarios/ajustes", get(comentarios::ajustes_handler))
+        .route("/api/comentarios/lista", get(comentarios::lista_handler))
+        .route(
+            "/api/comentarios/{id}",
+            get(comentarios::detalle_handler)
+                .patch(comentarios::editar_handler)
+                .delete(comentarios::borrar_handler),
+        )
         .route("/api/comentarios/plan", post(comentarios::plan_handler))
         .route("/api/comentarios/planes/{id}/aplicar", post(comentarios::aplicar_handler))
         .route("/api/comentarios/planes/{id}/descartar", post(comentarios::descartar_handler))

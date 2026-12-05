@@ -13,6 +13,7 @@
   import AudioRecorderModal from "./components/AudioRecorderModal.svelte";
   import AddonsModal from "./components/AddonsModal.svelte";
   import AiCardGeneratorModal from "./components/AiCardGeneratorModal.svelte";
+  import IaAjustesModal from "./components/IaAjustesModal.svelte";
   import Browser from "./components/Browser.svelte";
   import CardPreviewerModal from "./components/CardPreviewerModal.svelte";
   import CardTemplatesModal from "./components/CardTemplatesModal.svelte";
@@ -552,6 +553,10 @@
 
   {#if store.aiGeneratorOpen}
     <AiCardGeneratorModal />
+  {/if}
+
+  {#if store.iaAjustesOpen}
+    <IaAjustesModal />
   {/if}
 
   <MaintenanceModals />

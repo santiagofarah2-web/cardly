@@ -848,6 +848,22 @@ async fn paso(state: &AppState, rt: &Arc<UserRuntime>, a: &Value, ctx: &Ctx) -> 
     }
 }
 
+pub async fn ajustes_handler(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    let rt = match auth(&state, &headers) { Ok(r) => r, Err(e) => return e };
+    let tope: f64 = std::env::var("CARDLY_COMENTARIOS_TOPE_USD_DIA").ok().and_then(|v| v.parse().ok()).unwrap_or(1.0);
+    let (gastado, planes): (f64, i64) = abrir_db(&rt)
+        .and_then(|db| db.query_row("select coalesce(sum(usd),0), count(*) from planes where creado > ?1", params![now_secs() - 86400], |r| Ok((r.get(0)?, r.get(1)?))))
+        .unwrap_or((0.0, 0));
+    Json(json!({
+        "comentarios": {
+            "modelo": std::env::var("CARDLY_COMENTARIOS_MODELO").unwrap_or_else(|_| "anthropic/claude-opus-5.5".into()),
+            "esfuerzo": std::env::var("CARDLY_COMENTARIOS_ESFUERZO").unwrap_or_else(|_| "medium".into()),
+            "tope_usd_dia": tope, "gastado_24h": gastado, "planes_24h": planes,
+            "clave": std::env::var("CARDLY_OPENROUTER_API_KEY").or_else(|_| std::env::var("OPENROUTER_API_KEY")).is_ok()
+        }
+    })).into_response()
+}
+
 pub async fn descartar_handler(State(state): State<Arc<AppState>>, headers: HeaderMap, Path(plan_id): Path<i64>) -> Response {
     let rt = match auth(&state, &headers) { Ok(r) => r, Err(e) => return e };
     match abrir_db(&rt).and_then(|db| db.execute("update planes set estado = 'descartado' where id = ?1 and estado = 'listo'", params![plan_id])) {

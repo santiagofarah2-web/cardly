@@ -11,6 +11,7 @@ pub mod demo;
 pub mod files;
 pub mod media;
 pub mod plugins;
+pub mod prompts;
 pub mod puente;
 pub mod rpc;
 pub mod static_assets;
@@ -42,6 +43,7 @@ pub struct AppState {
     pub users: UserManager,
     pub rpc: RpcRegistry,
     pub ai_quota: Arc<ai::AiQuotaManager>,
+    pub jitter: Arc<jitter::Motor>,
 }
 
 impl AppState {
@@ -63,6 +65,7 @@ impl AppState {
             users,
             rpc,
             ai_quota,
+            jitter: Arc::default(),
         })
     }
 

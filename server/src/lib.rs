@@ -6,11 +6,15 @@ pub mod auth;
 pub mod cas;
 pub mod comentarios;
 pub mod jitter;
+pub mod manana;
+pub mod pensar;
+pub mod pensar_reglas;
 pub mod config;
 pub mod demo;
 pub mod files;
 pub mod media;
 pub mod plugins;
+pub mod prompts;
 pub mod puente;
 pub mod rpc;
 pub mod static_assets;
@@ -169,6 +173,13 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/jitter/variante", post(jitter::variante_handler))
         .route("/api/jitter/precarga", post(jitter::precarga_handler))
         .route("/api/jitter/config", get(jitter::config_handler))
+        // Pensar las malas y Mañana
+        .route("/api/pensar/config", get(pensar::config_handler))
+        .route("/api/pensar/preparar", post(pensar::preparar_handler))
+        .route("/api/pensar/abrir", post(pensar::abrir_handler))
+        .route("/api/pensar/responder", post(pensar::responder_handler))
+        .route("/api/pensar/cerrar", post(pensar::cerrar_handler))
+        .route("/api/manana", get(manana::manana_handler))
         // Comentarios con IA (ver comentarios.rs)
         .route(
             "/api/comentarios",

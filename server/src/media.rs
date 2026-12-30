@@ -4,6 +4,7 @@
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::UNIX_EPOCH;
 
 use axum::body::Body;
 use axum::http::header;
@@ -35,6 +36,9 @@ img-src 'self'; \
 font-src 'self'; \
 media-src 'self'; \
 sandbox allow-same-origin";
+
+/// Con `ETag`, pasado este plazo el navegador revalida en vez de volver a bajar el archivo.
+const MEDIA_CACHE: &str = "private, max-age=86400";
 
 pub fn mime_for_path(path: &str) -> &'static str {
     let ext = Path::new(path)
@@ -124,6 +128,27 @@ pub async fn serve_file_with_range(
     };
     let file_size = meta.len();
     let mime = mime_for_path(&full_path.to_string_lossy());
+    let modified = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_nanos());
+    let etag = format!("\"{file_size:x}-{modified:x}\"");
+
+    let unchanged = headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.split(',').any(|t| t.trim().trim_start_matches("W/") == etag));
+    if unchanged {
+        let mut builder = Response::builder()
+            .status(StatusCode::NOT_MODIFIED)
+            .header(header::ETAG, &etag)
+            .header(header::CACHE_CONTROL, MEDIA_CACHE);
+        if untrusted_media {
+            builder = builder.header(header::CONTENT_SECURITY_POLICY, UNTRUSTED_MEDIA_CSP);
+        }
+        return builder.body(Body::empty()).unwrap();
+    }
 
     // Handle single byte-range request (e.g. `Range: bytes=0-1023` or `bytes=100-`).
     if let Some(range_val) = headers.get(header::RANGE).and_then(|v| v.to_str().ok()) {
@@ -146,7 +171,8 @@ pub async fn serve_file_with_range(
                     header::CONTENT_RANGE,
                     format!("bytes {start}-{end}/{file_size}"),
                 )
-                .header(header::CACHE_CONTROL, "private, max-age=3600");
+                .header(header::ETAG, &etag)
+                .header(header::CACHE_CONTROL, MEDIA_CACHE);
             if untrusted_media {
                 builder = builder.header(header::CONTENT_SECURITY_POLICY, UNTRUSTED_MEDIA_CSP);
             }
@@ -169,7 +195,8 @@ pub async fn serve_file_with_range(
         .header(header::CONTENT_TYPE, mime)
         .header(header::ACCEPT_RANGES, "bytes")
         .header(header::CONTENT_LENGTH, file_size.to_string())
-        .header(header::CACHE_CONTROL, "private, max-age=3600");
+        .header(header::ETAG, &etag)
+        .header(header::CACHE_CONTROL, MEDIA_CACHE);
     if untrusted_media {
         builder = builder.header(header::CONTENT_SECURITY_POLICY, UNTRUSTED_MEDIA_CSP);
     }

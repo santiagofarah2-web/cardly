@@ -5,9 +5,20 @@
 
 use std::net::IpAddr;
 use std::net::SocketAddr;
+use std::pin::Pin;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::task::Context;
+use std::task::Poll;
 
 use anki_proto::cards::Card;
 use anki_proto::cards::CardId;
+use anki_proto::collection::OpChanges;
+use anki_proto::collection::OpChangesWithCount;
+use anki_proto::collection::OpChangesWithId;
+use anki_proto::decks::DeckId;
+use anki_proto::generic;
 use axum::body::Body;
 use axum::http::header;
 use axum::http::Method;
@@ -17,12 +28,20 @@ use axum::Router;
 use axum_client_ip::ClientIpSource;
 use cardly_server::auth::API_TOKEN_HEADER;
 use cardly_server::build_router;
+use cardly_server::cas::hash_bytes;
 use cardly_server::config::parse_users;
 use cardly_server::config::ServerConfig;
+use cardly_server::rpc::call_rslib_method;
+use cardly_server::user_runtime::UserRuntime;
 use cardly_server::AppState;
 use http_body_util::BodyExt;
 use prost::Message;
+use serde_json::json;
+use serde_json::Value;
 use tempfile::TempDir;
+use tokio::io::AsyncRead;
+use tokio::io::ReadBuf;
+use tokio_util::io::ReaderStream;
 use tower::ServiceExt;
 
 const PUENTE_TOKEN: &str = "puente-token-de-prueba-0123456789abcdef";
@@ -30,15 +49,22 @@ const PUENTE_TOKEN: &str = "puente-token-de-prueba-0123456789abcdef";
 struct Harness {
     _tmp: TempDir,
     app: Router,
+    state: Arc<AppState>,
 }
 
 impl Harness {
     fn new() -> Self {
+        Self::con_limite(64 * 1024 * 1024)
+    }
+
+    fn con_limite(max_upload: usize) -> Self {
         std::env::set_var("CARDLY_PUENTE_TOKEN", PUENTE_TOKEN);
         let tmp = TempDir::new().expect("tempdir");
         let mock = tmp.path().join("mock_upstream_web");
         let sveltekit = mock.join("sveltekit");
         std::fs::create_dir_all(&sveltekit).unwrap();
+        std::fs::create_dir_all(mock.join("js")).unwrap();
+        std::fs::write(mock.join("js/reviewer.js"), b"// js").unwrap();
         std::fs::write(
             sveltekit.join("index.html"),
             b"<!DOCTYPE html><html><head><title>Mock</title></head><body>x</body></html>",
@@ -53,13 +79,117 @@ impl Harness {
             None,
             b"test-session-secret-key-32-bytes!".to_vec(),
             false,
-            64 * 1024 * 1024,
+            max_upload,
             ClientIpSource::ConnectInfo,
             users,
         )
         .expect("config");
-        let app = build_router(AppState::new(config));
-        Self { _tmp: tmp, app }
+        let state = AppState::new(config);
+        let app = build_router(state.clone());
+        Self { _tmp: tmp, app, state }
+    }
+
+    fn runtime(&self) -> Arc<UserRuntime> {
+        self.state.users.get_or_init("alice").expect("runtime")
+    }
+
+    fn carpeta_usuario(&self) -> std::path::PathBuf {
+        self._tmp.path().join("users").join("alice")
+    }
+
+    /// Archivos en una subcarpeta del usuario (0 si aún no existe).
+    fn archivos(&self, carpeta: &str) -> usize {
+        std::fs::read_dir(self.carpeta_usuario().join(carpeta)).map_or(0, |d| d.count())
+    }
+
+    /// RPC directo a rslib, sin pasar por HTTP.
+    async fn rslib<M: Message + Default>(&self, metodo: &str, req: impl Message) -> M {
+        let rt = self.runtime();
+        let out = call_rslib_method(&self.state, &rt, metodo, req.encode_to_vec())
+            .await
+            .unwrap_or_else(|e| panic!("{metodo}: {e:?}"));
+        M::decode(out.as_slice()).unwrap()
+    }
+
+    /// Nota Basic en el mazo Default. Devuelve (nota, carta).
+    async fn nota(&self, anverso: &str) -> (i64, i64) {
+        let nts: anki_proto::notetypes::NotetypeNames =
+            self.rslib("getNotetypeNames", generic::Empty {}).await;
+        let basic = nts.entries.iter().find(|e| e.name == "Basic").unwrap().id;
+        let alta: anki_proto::notes::AddNoteResponse = self
+            .rslib(
+                "addNote",
+                anki_proto::notes::AddNoteRequest {
+                    note: Some(anki_proto::notes::Note {
+                        id: 0,
+                        guid: String::new(),
+                        notetype_id: basic,
+                        mtime_secs: 0,
+                        usn: 0,
+                        tags: vec![],
+                        fields: vec![anverso.into(), "R".into()],
+                    }),
+                    deck_id: 1,
+                },
+            )
+            .await;
+        let cartas = self.buscar(&format!("nid:{}", alta.note_id)).await;
+        (alta.note_id, cartas[0])
+    }
+
+    async fn buscar(&self, search: &str) -> Vec<i64> {
+        let req = anki_proto::search::SearchRequest {
+            search: search.into(),
+            order: None,
+        };
+        let r: anki_proto::search::SearchResponse = self.rslib("searchCards", req).await;
+        r.ids
+    }
+
+    async fn carta(&self, cid: i64) -> Card {
+        self.rslib("getCard", CardId { cid }).await
+    }
+
+    /// `.apkg` de las notas pedidas, como el que arma el escritorio.
+    async fn paquete(&self, note_ids: Vec<i64>) -> Vec<u8> {
+        use anki_proto::import_export::export_limit::Limit;
+        let destino = self._tmp.path().join("salida.apkg");
+        let req = anki_proto::import_export::ExportAnkiPackageRequest {
+            out_path: destino.to_string_lossy().to_string(),
+            options: Some(anki_proto::import_export::ExportAnkiPackageOptions {
+                with_scheduling: true,
+                with_deck_configs: true,
+                with_media: true,
+                legacy: false,
+            }),
+            limit: Some(anki_proto::import_export::ExportLimit {
+                limit: Some(Limit::NoteIds(anki_proto::notes::NoteIds { note_ids })),
+            }),
+        };
+        let _: generic::UInt32 = self.rslib("exportAnkiPackage", req).await;
+        std::fs::read(destino).unwrap()
+    }
+
+    async fn responder(&self, mut req: Request<Body>) -> axum::response::Response {
+        req.extensions_mut()
+            .insert(axum::extract::ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 12345))));
+        self.app.clone().oneshot(req).await.expect("oneshot")
+    }
+
+    /// Pedido del puente con cuerpo crudo.
+    async fn crudo(&self, method: Method, uri: &str, body: Vec<u8>) -> (StatusCode, Value) {
+        let (s, b) = self.send(pedido_puente(method, uri, body)).await;
+        (s, serde_json::from_slice(&b).unwrap_or(Value::Null))
+    }
+
+    async fn subir(&self, paquete: Vec<u8>) -> (StatusCode, Value) {
+        self.crudo(Method::POST, "/api/puente/subir-paquete", paquete).await
+    }
+
+    async fn estado(&self) -> Value {
+        let (s, v) = self.crudo(Method::GET, "/api/puente/estado", Vec::new()).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        v
     }
 
     async fn send(&self, mut req: Request<Body>) -> (StatusCode, Vec<u8>) {
@@ -121,6 +251,15 @@ impl Harness {
         let (s, b) = self.send(req).await;
         (s, serde_json::from_slice(&b).unwrap_or(serde_json::Value::Null))
     }
+}
+
+fn pedido_puente(method: Method, uri: &str, body: Vec<u8>) -> Request<Body> {
+    Request::builder()
+        .method(method)
+        .uri(uri)
+        .header(header::AUTHORIZATION, format!("Bearer {PUENTE_TOKEN}"))
+        .body(Body::from(body))
+        .unwrap()
 }
 
 #[tokio::test]
@@ -280,4 +419,529 @@ async fn puente_estado_cambios_y_aplicar_con_conflicto_por_ultimo_repaso() {
         )
         .await;
     assert_eq!(r5["ausentes"].as_array().unwrap().len(), 1);
+}
+
+/// Cuerpo vacío que anota si alguien intentó leerlo.
+struct Espia(Arc<AtomicBool>);
+
+impl AsyncRead for Espia {
+    fn poll_read(self: Pin<&mut Self>, _: &mut Context<'_>, _: &mut ReadBuf<'_>) -> Poll<std::io::Result<()>> {
+        self.0.store(true, Ordering::SeqCst);
+        Poll::Ready(Ok(()))
+    }
+}
+
+#[tokio::test]
+async fn sin_credenciales_no_se_lee_el_cuerpo_ni_se_guarda_nada() {
+    let h = Harness::new();
+    let leido = Arc::new(AtomicBool::new(false));
+    let cuerpo = || Body::from_stream(ReaderStream::new(Espia(leido.clone())));
+    for (method, uri) in [
+        (Method::POST, "/api/puente/subir-paquete"),
+        (Method::POST, "/api/puente/aplicar"),
+        (Method::PUT, "/api/puente/media/x.png"),
+        (Method::PUT, "/api/puente/prompts"),
+        (Method::POST, "/_anki/getNote"),
+    ] {
+        let req = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(header::CONTENT_TYPE, "application/binary")
+            .body(cuerpo())
+            .unwrap();
+        let (s, _) = h.send(req).await;
+        assert_eq!(s, StatusCode::UNAUTHORIZED, "{uri}");
+        assert!(!leido.load(Ordering::SeqCst), "{uri}: leyó el cuerpo sin autenticar");
+    }
+    assert_eq!(h.archivos("tmp"), 0);
+
+    // Control: con el token sí se lee, así que el espía sirve.
+    let req = Request::builder()
+        .method(Method::PUT)
+        .uri("/api/puente/media/x.png")
+        .header(header::AUTHORIZATION, format!("Bearer {PUENTE_TOKEN}"))
+        .body(cuerpo())
+        .unwrap();
+    let (s, _) = h.send(req).await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(leido.load(Ordering::SeqCst));
+}
+
+#[tokio::test]
+async fn cuerpo_sobre_el_limite_da_413_sin_dejar_archivo() {
+    let h = Harness::con_limite(64);
+    let (s, _) = h.subir(vec![0u8; 1000]).await;
+    assert_eq!(s, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(h.archivos("tmp"), 0);
+
+    let (cookie, token) = h.login().await;
+    let (s, _) = h.rpc(&cookie, &token, "getNotetypeNames", vec![0u8; 1000]).await;
+    assert_eq!(s, StatusCode::PAYLOAD_TOO_LARGE);
+}
+
+#[tokio::test]
+async fn paquete_corrupto_da_error_y_se_borra() {
+    let h = Harness::new();
+    h.nota("ya estaba").await;
+    let (s, _) = h.subir(b"esto no es un paquete".to_vec()).await;
+    assert_eq!(s, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(h.buscar("").await.len(), 1);
+    assert_eq!(h.archivos("tmp"), 0);
+}
+
+#[tokio::test]
+async fn al_abrir_la_carpeta_se_borran_los_paquetes_viejos() {
+    let h = Harness::new();
+    let tmp = h.carpeta_usuario().join("tmp");
+    std::fs::create_dir_all(&tmp).unwrap();
+    std::fs::write(tmp.join("puente_viejo.apkg"), b"x").unwrap();
+    h.runtime();
+    assert_eq!(h.archivos("tmp"), 0);
+}
+
+#[tokio::test]
+async fn subir_paquete_cuenta_respalda_una_vez_y_se_puede_repetir() {
+    let origen = Harness::new();
+    let _: generic::String = origen
+        .rslib(
+            "addMediaFile",
+            anki_proto::media::AddMediaFileRequest {
+                desired_name: "compartida.png".into(),
+                data: b"imagen inventada".to_vec(),
+            },
+        )
+        .await;
+    let (n1, _) = origen.nota("uno <img src=\"compartida.png\">").await;
+    let (n2, _) = origen.nota("dos <img src=\"compartida.png\">").await;
+    let p1 = origen.paquete(vec![n1]).await;
+    let p2 = origen.paquete(vec![n2]).await;
+
+    let h = Harness::new();
+    let (s, r) = h.subir(p1.clone()).await;
+    assert_eq!(s, StatusCode::OK, "{r}");
+    assert_eq!(r["bytes"], p1.len());
+    assert_eq!(r["sha256"], hash_bytes(&p1));
+    assert_eq!(r["respaldo"], "creado");
+    assert_eq!(r["notas"]["nuevas"], 1);
+    assert_eq!(r["cartas"], json!({ "antes": 0, "despues": 1 }));
+    assert_eq!(r["media_nuevos"], 1);
+
+    let (s, r) = h.subir(p1).await;
+    assert_eq!(s, StatusCode::OK, "{r}");
+    assert_eq!(r["respaldo"], "reciente");
+    assert_eq!(r["notas"]["nuevas"], 0);
+    assert_eq!(r["notas"]["duplicadas"], 1);
+    assert_eq!(r["cartas"], json!({ "antes": 1, "despues": 1 }));
+    assert_eq!(r["media_nuevos"], 0);
+
+    let (s, r) = h.subir(p2).await;
+    assert_eq!(s, StatusCode::OK, "{r}");
+    assert_eq!(r["notas"]["nuevas"], 1);
+    assert_eq!(r["media_nuevos"], 0);
+    assert_eq!(h.archivos("media"), 1);
+    assert_eq!(h.archivos("backups"), 1);
+    assert_eq!(h.archivos("tmp"), 0);
+}
+
+#[tokio::test]
+async fn un_segundo_import_simultaneo_da_409() {
+    let h = Harness::new();
+    let _ocupado = h.runtime().import_lock.clone().try_lock_owned().unwrap();
+    let (s, _) = h.subir(b"paquete".to_vec()).await;
+    assert_eq!(s, StatusCode::CONFLICT);
+    assert_eq!(h.archivos("tmp"), 0);
+}
+
+#[tokio::test]
+async fn el_import_termina_aunque_el_cliente_se_desconecte() {
+    let origen = Harness::new();
+    let (nid, _) = origen.nota("sigue solo").await;
+    let paquete = origen.paquete(vec![nid]).await;
+
+    let h = Harness::new();
+    let rt = h.runtime();
+    let pedido = pedido_puente(Method::POST, "/api/puente/subir-paquete", paquete);
+    let tarea = tokio::spawn(h.app.clone().oneshot(pedido));
+    while rt.import_lock.try_lock().is_ok() && !tarea.is_finished() {
+        tokio::task::yield_now().await;
+    }
+    tarea.abort();
+    drop(rt.import_lock.lock().await);
+
+    assert_eq!(h.buscar("").await.len(), 1);
+    assert_eq!(h.archivos("tmp"), 0);
+}
+
+#[tokio::test]
+async fn suspendidas_siguen_suspendidas_y_los_filtrados_se_vacian() {
+    let origen = Harness::new();
+    let (n1, c1) = origen.nota("suspendida").await;
+    let (n2, c2) = origen.nota("en filtrado").await;
+    let _: OpChangesWithCount = origen
+        .rslib(
+            "buryOrSuspendCards",
+            anki_proto::scheduler::BuryOrSuspendCardsRequest {
+                card_ids: vec![c1],
+                ..Default::default()
+            },
+        )
+        .await;
+    let filtrado = anki_proto::decks::FilteredDeckForUpdate {
+        id: 0,
+        name: "Filtrado de prueba".into(),
+        config: Some(anki_proto::decks::deck::Filtered {
+            reschedule: true,
+            search_terms: vec![anki_proto::decks::deck::filtered::SearchTerm {
+                search: "deck:Default".into(),
+                limit: 100,
+                order: 0,
+            }],
+            ..Default::default()
+        }),
+        allow_empty: false,
+    };
+    let _: OpChangesWithId = origen.rslib("addOrUpdateFilteredDeck", filtrado).await;
+    assert_ne!(origen.carta(c2).await.original_deck_id, 0);
+    let paquete = origen.paquete(vec![n1, n2]).await;
+
+    let h = Harness::new();
+    let (s, r) = h.subir(paquete).await;
+    assert_eq!(s, StatusCode::OK, "{r}");
+    assert_eq!(h.carta(c1).await.queue, -1);
+    let c = h.carta(c2).await;
+    assert_eq!((c.deck_id, c.original_deck_id), (1, 0));
+}
+
+#[tokio::test]
+async fn config_activa_fsrs_y_copia_preset_y_limites() {
+    let h = Harness::new();
+    let (_, cid) = h.nota("P").await;
+    assert_eq!(h.estado().await["fsrs"], false);
+
+    let actual: generic::Json = h
+        .rslib(
+            "getDeckConfigLegacy",
+            anki_proto::deck_config::DeckConfigId { dcid: 1 },
+        )
+        .await;
+    let mut preset: Value = serde_json::from_slice(&actual.json).unwrap();
+    preset["name"] = json!("Preset inventado");
+    let (s, r) = h
+        .puente(
+            Method::POST,
+            "/api/puente/config",
+            json!({
+                "col": { "fsrs": true, "rollover": 4, "creationOffset": 999 },
+                "presets": [preset],
+                "mazos": [
+                    { "nombre": "Default", "conf": 1, "newLimit": 7, "reviewLimit": null, "desiredRetention": 90 },
+                    { "nombre": "Aun no existe", "conf": 1 }
+                ]
+            }),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "{r}");
+    assert_eq!(
+        r,
+        json!({ "claves": 2, "presets": 1, "mazos": 2, "mazos_no_encontrados": [] })
+    );
+    assert_eq!(h.estado().await["fsrs"], true);
+    let mazo: generic::Json = h.rslib("getDeckLegacy", DeckId { did: 1 }).await;
+    let mazo: Value = serde_json::from_slice(&mazo.json).unwrap();
+    assert_eq!(mazo["newLimit"], 7);
+    let actual: generic::Json = h
+        .rslib(
+            "getDeckConfigLegacy",
+            anki_proto::deck_config::DeckConfigId { dcid: 1 },
+        )
+        .await;
+    let preset: Value = serde_json::from_slice(&actual.json).unwrap();
+    assert_eq!(preset["name"], "Preset inventado");
+
+    // Con FSRS activo, responder deja memoria.
+    let cola: anki_proto::scheduler::QueuedCards = h
+        .rslib(
+            "getQueuedCards",
+            anki_proto::scheduler::GetQueuedCardsRequest {
+                fetch_limit: 1,
+                intraday_learning_only: false,
+            },
+        )
+        .await;
+    let estados = cola.cards[0].states.clone().unwrap();
+    let _: OpChanges = h
+        .rslib(
+            "answerCard",
+            anki_proto::scheduler::CardAnswer {
+                card_id: cid,
+                current_state: estados.current,
+                new_state: estados.good,
+                rating: anki_proto::scheduler::card_answer::Rating::Good as i32,
+                answered_at_millis: std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_millis() as i64,
+                milliseconds_taken: 1000,
+            },
+        )
+        .await;
+    assert!(h.carta(cid).await.memory_state.is_some());
+}
+
+#[tokio::test]
+async fn inventario_media_y_cache_http() {
+    let h = Harness::new();
+    let (_, cid) = h.nota("P").await;
+    let pregunta = json!({ "card_ids": [cid, 999], "media": ["foto uno.png"] });
+    let (s, r) = h
+        .puente(Method::POST, "/api/puente/inventario", pregunta.clone())
+        .await;
+    assert_eq!(s, StatusCode::OK, "{r}");
+    assert_eq!(r, json!({ "faltan_cartas": [999], "faltan_media": ["foto uno.png"] }));
+
+    for malo in ["..%2Ffuera.png", "a%2Fb.png", ".oculto"] {
+        let (s, _) = h
+            .crudo(Method::PUT, &format!("/api/puente/media/{malo}"), b"x".to_vec())
+            .await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{malo}");
+    }
+    let (s, r) = h
+        .crudo(Method::PUT, "/api/puente/media/foto%20uno.png", b"imagen".to_vec())
+        .await;
+    assert_eq!(s, StatusCode::OK, "{r}");
+    let (_, r) = h.puente(Method::POST, "/api/puente/inventario", pregunta).await;
+    assert_eq!(r["faltan_media"], json!([]));
+
+    let (cookie, _) = h.login().await;
+    let get = || Request::get("/foto%20uno.png").header(header::COOKIE, &cookie);
+    let primera = h.responder(get().body(Body::empty()).unwrap()).await;
+    assert_eq!(primera.status(), StatusCode::OK);
+    assert_eq!(primera.headers()[header::CACHE_CONTROL], "private, max-age=86400");
+    let etag = primera.headers()[header::ETAG].clone();
+    let segunda = h
+        .responder(get().header(header::IF_NONE_MATCH, etag).body(Body::empty()).unwrap())
+        .await;
+    assert_eq!(segunda.status(), StatusCode::NOT_MODIFIED);
+
+    let js = h
+        .responder(Request::get("/_anki/js/reviewer.js").body(Body::empty()).unwrap())
+        .await;
+    assert_eq!(js.headers()[header::CACHE_CONTROL], "public, max-age=86400");
+}
+
+#[tokio::test]
+async fn prompts_se_guardan_y_se_informan_por_hash() {
+    let h = Harness::new();
+    let (s, r) = h
+        .puente(
+            Method::PUT,
+            "/api/puente/prompts",
+            json!({ "prompts": [
+                { "clave": "jitter", "nombre": "v1", "texto": "texto inventado" },
+                { "clave": "pistas", "nombre": "v1", "texto": "otro texto" }
+            ] }),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "{r}");
+    assert_eq!(r, json!({ "guardados": 2 }));
+
+    // Una entrada mala rechaza todo el envío.
+    for mala in [
+        json!({ "clave": "desconocida", "nombre": "", "texto": "x" }),
+        json!({ "clave": "gatillo", "nombre": "", "texto": "  " }),
+    ] {
+        let (s, _) = h
+            .puente(
+                Method::PUT,
+                "/api/puente/prompts",
+                json!({ "prompts": [{ "clave": "eunacom", "nombre": "", "texto": "x" }, mala] }),
+            )
+            .await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+    }
+
+    let estado = h.estado().await;
+    assert_eq!(
+        estado["prompts"],
+        json!({ "jitter": hash_bytes(b"texto inventado"), "pistas": hash_bytes(b"otro texto") })
+    );
+    assert_eq!(
+        estado["capacidades"],
+        json!(["inventario", "config", "media", "prompts", "mazo"])
+    );
+    let leido = cardly_server::prompts::leer(&h.runtime(), "jitter").unwrap();
+    assert_eq!((leido.nombre.as_str(), leido.texto.as_str()), ("v1", "texto inventado"));
+}
+
+#[tokio::test]
+async fn aplicar_mueve_de_mazo_sin_borrar_la_memoria_fsrs() {
+    let h = Harness::new();
+    let (_, cid) = h.nota("P").await;
+    let original = h.carta(cid).await;
+    let today = h.estado().await["days_elapsed"].as_i64().unwrap();
+    let mut carta = json!({
+        "id": cid, "ctype": 2, "queue": 2, "due": today + 5, "interval": 5, "ease_factor": 2500,
+        "reps": 1, "lapses": 0, "remaining_steps": 0, "flags": 0, "en_filtrado": false,
+        "memory_state": { "stability": 21.5, "difficulty": 4.2 }, "desired_retention": 0.9,
+        "decay": 0.15, "custom_data": "", "mtime_secs": original.mtime_secs + 1000,
+        "max_rev": 0, "rev_sync": 0, "mazo": "Raiz::Sub"
+    });
+    let revlog_suelto = json!({
+        "id": 1_700_000_000_000i64, "cid": 999_999, "ease": 3, "ivl": 1, "last_ivl": 0,
+        "factor": 2500, "time": 1000, "kind": 0
+    });
+    let (s, r) = h
+        .puente(
+            Method::POST,
+            "/api/puente/aplicar",
+            json!({ "days_elapsed": today, "cartas": [carta.clone()], "revlog": [revlog_suelto] }),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "{r}");
+    assert_eq!(r["aplicadas"].as_array().unwrap().len(), 1);
+    assert_eq!(r["ausentes"], json!([999_999]));
+    let sub: DeckId = h
+        .rslib("getDeckIdByName", generic::String { val: "Raiz::Sub".into() })
+        .await;
+    let movida = h.carta(cid).await;
+    assert_eq!(movida.deck_id, sub.did);
+    assert_eq!(movida.memory_state.unwrap().stability, 21.5);
+
+    carta["memory_state"] = Value::Null;
+    carta["mazo"] = json!("Default");
+    carta["mtime_secs"] = json!(original.mtime_secs + 1_000_000);
+    let (s, r) = h
+        .puente(
+            Method::POST,
+            "/api/puente/aplicar",
+            json!({ "days_elapsed": today, "cartas": [carta], "revlog": [] }),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "{r}");
+    let devuelta = h.carta(cid).await;
+    assert_eq!(devuelta.deck_id, 1);
+    assert_eq!(devuelta.memory_state.unwrap().stability, 21.5);
+}
+
+/// Estado de una carta repasada en el escritorio, más nuevo que el de Cardly, con su mazo.
+fn carta_movida(original: &Card, hoy: i64, mazo: &str) -> Value {
+    json!({
+        "id": original.id, "ctype": 2, "queue": 2, "due": hoy + 5, "interval": 5, "ease_factor": 2500,
+        "reps": 1, "lapses": 0, "remaining_steps": 0, "flags": 0, "en_filtrado": false,
+        "memory_state": { "stability": 21.5, "difficulty": 4.2 }, "desired_retention": 0.9,
+        "decay": 0.15, "custom_data": "", "mtime_secs": original.mtime_secs + 1000,
+        "max_rev": 0, "rev_sync": 0, "mazo": mazo
+    })
+}
+
+#[tokio::test]
+async fn un_mazo_que_aun_no_existe_nace_con_su_preset() {
+    let h = Harness::new();
+    let (_, cid) = h.nota("P").await;
+    let actual: generic::Json = h
+        .rslib(
+            "getDeckConfigLegacy",
+            anki_proto::deck_config::DeckConfigId { dcid: 1 },
+        )
+        .await;
+    let mut preset: Value = serde_json::from_slice(&actual.json).unwrap();
+    let conf = 1_700_000_000_000i64;
+    preset["id"] = json!(conf);
+    preset["name"] = json!("Preset inventado");
+    // Como en el addon: la config llega antes de `aplicar`, cuando el mazo todavía no está.
+    let (s, r) = h
+        .puente(
+            Method::POST,
+            "/api/puente/config",
+            json!({ "presets": [preset], "mazos": [{ "nombre": "Raiz::Nuevo", "conf": conf, "newLimit": 3 }] }),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "{r}");
+    assert_eq!(r["mazos"], 1);
+
+    let hoy = h.estado().await["days_elapsed"].as_i64().unwrap();
+    let carta = carta_movida(&h.carta(cid).await, hoy, "Raiz::Nuevo");
+    let (s, r) = h
+        .puente(
+            Method::POST,
+            "/api/puente/aplicar",
+            json!({ "days_elapsed": hoy, "cartas": [carta], "revlog": [] }),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "{r}");
+    let did = h.carta(cid).await.deck_id;
+    let mazo: generic::Json = h.rslib("getDeckLegacy", DeckId { did }).await;
+    let mazo: Value = serde_json::from_slice(&mazo.json).unwrap();
+    assert_eq!(mazo["name"], "Raiz::Nuevo");
+    assert_eq!(mazo["conf"], conf);
+    assert_eq!(mazo["newLimit"], 3);
+}
+
+#[tokio::test]
+async fn un_filtrado_que_ocupa_el_nombre_no_frena_al_escritorio() {
+    let h = Harness::new();
+    let (_, c1) = h.nota("uno").await;
+    let (_, c2) = h.nota("dos").await;
+    for nombre in ["Choca", "Padre", "Otro"] {
+        let filtrado = anki_proto::decks::FilteredDeckForUpdate {
+            id: 0,
+            name: nombre.into(),
+            config: Some(anki_proto::decks::deck::Filtered {
+                reschedule: true,
+                search_terms: vec![anki_proto::decks::deck::filtered::SearchTerm {
+                    search: "tag:nada".into(),
+                    limit: 100,
+                    order: 0,
+                }],
+                ..Default::default()
+            }),
+            allow_empty: true,
+        };
+        let _: OpChangesWithId = h.rslib("addOrUpdateFilteredDeck", filtrado).await;
+    }
+
+    let hoy = h.estado().await["days_elapsed"].as_i64().unwrap();
+    let cartas = [
+        carta_movida(&h.carta(c1).await, hoy, "Choca"),
+        carta_movida(&h.carta(c2).await, hoy, "Padre::Sub"),
+    ];
+    let (s, r) = h
+        .puente(
+            Method::POST,
+            "/api/puente/aplicar",
+            json!({ "days_elapsed": hoy, "cartas": cartas, "revlog": [] }),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "{r}");
+    assert_eq!(r["aplicadas"].as_array().unwrap().len(), 2);
+    for (cid, nombre) in [(c1, "Choca"), (c2, "Padre::Sub")] {
+        let id: DeckId = h
+            .rslib("getDeckIdByName", generic::String { val: nombre.into() })
+            .await;
+        assert_eq!(h.carta(cid).await.deck_id, id.did, "{nombre}");
+    }
+
+    // La config tampoco tropieza con un filtrado del mismo nombre.
+    let (s, r) = h
+        .puente(
+            Method::POST,
+            "/api/puente/config",
+            json!({ "mazos": [{ "nombre": "Otro", "conf": 1, "newLimit": 5 }] }),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "{r}");
+    assert_eq!(r["mazos"], 1);
+    let id: DeckId = h
+        .rslib("getDeckIdByName", generic::String { val: "Otro".into() })
+        .await;
+    let mazo: generic::Json = h.rslib("getDeckLegacy", id).await;
+    let mazo: Value = serde_json::from_slice(&mazo.json).unwrap();
+    assert_eq!((&mazo["dyn"], &mazo["newLimit"]), (&json!(0), &json!(5)));
+
+    // Los filtrados no se borran: quedan con otro nombre.
+    for nombre in ["Choca (filtrado)", "Padre (filtrado)", "Otro (filtrado)"] {
+        let _: DeckId = h
+            .rslib("getDeckIdByName", generic::String { val: nombre.into() })
+            .await;
+    }
 }

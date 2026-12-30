@@ -16,7 +16,7 @@ use anki_proto::media::AddMediaFromUrlResponse;
 use anki_proto::media::TrashMediaFilesRequest;
 use anki_proto::search::BrowserRow;
 use anki_proto_gen::get_services;
-use axum::body::Bytes;
+use axum::body::Body;
 use axum::extract::Path;
 use axum::extract::State;
 use axum::http::header;
@@ -158,7 +158,7 @@ fn text_error(status: StatusCode, msg: impl Into<String>) -> Response {
         .unwrap()
 }
 
-fn decode_backend_error(err_bytes: &[u8]) -> String {
+pub(crate) fn decode_backend_error(err_bytes: &[u8]) -> String {
     match BackendError::decode(err_bytes) {
         Ok(err) if !err.message.is_empty() => err.message,
         Ok(err) => format!("Backend error (kind {})", err.kind),
@@ -202,7 +202,7 @@ pub async fn handle_anki_rpc(
     ClientIp(client_ip): ClientIp,
     Path(method): Path<String>,
     headers: HeaderMap,
-    body: Bytes,
+    body: Body,
 ) -> Response {
     // Require authenticated session cookie.
     let Some(claims) = authenticate_request(&state, &headers) else {
@@ -246,6 +246,17 @@ pub async fn handle_anki_rpc(
     let runtime = match state.users.get_or_init(&claims.u) {
         Ok(rt) => rt,
         Err(e) => return text_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+
+    // El cuerpo se lee recién ahora: sin sesión ni token no se carga nada en memoria.
+    let body = match axum::body::to_bytes(body, state.config.max_upload_bytes).await {
+        Ok(b) => b,
+        Err(e) => {
+            return text_error(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                format!("Request body too large or unreadable: {e}"),
+            )
+        }
     };
 
     debug!(user = %claims.u, method = %method, bytes = body.len(), "POST /_anki");

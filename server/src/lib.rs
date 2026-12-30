@@ -11,6 +11,7 @@ pub mod demo;
 pub mod files;
 pub mod media;
 pub mod plugins;
+pub mod prompts;
 pub mod puente;
 pub mod rpc;
 pub mod static_assets;
@@ -188,10 +189,18 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         // Puente con Anki de escritorio (bearer CARDLY_PUENTE_TOKEN, ver puente.rs)
         .route("/api/puente/estado", get(puente::estado_handler))
         .route("/api/puente/respaldo", post(puente::respaldo_handler))
+        // El paquete llega como flujo y el propio handler aplica CARDLY_MAX_UPLOAD_MB.
+        .route("/api/puente/subir-paquete", post(puente::subir_paquete_handler))
         .route(
-            "/api/puente/subir-paquete",
-            post(puente::subir_paquete_handler).layer(DefaultBodyLimit::max(max_upload)),
+            "/api/puente/inventario",
+            post(puente::inventario_handler).layer(DefaultBodyLimit::max(16 * 1024 * 1024)),
         )
+        .route("/api/puente/config", post(puente::config_handler))
+        .route(
+            "/api/puente/media/{nombre}",
+            put(puente::media_handler).layer(DefaultBodyLimit::max(50 * 1024 * 1024)),
+        )
+        .route("/api/puente/prompts", put(puente::prompts_handler))
         .route(
             "/api/puente/aplicar",
             post(puente::aplicar_handler).layer(DefaultBodyLimit::max(64 * 1024 * 1024)),
@@ -207,10 +216,8 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             "/_anki/cardly-theme.css",
             get(static_assets::cardly_theme_css_handler),
         )
-        .route(
-            "/_anki/{method}",
-            post(rpc::handle_anki_rpc).layer(DefaultBodyLimit::max(max_upload)),
-        )
+        // El handler lee el cuerpo (hasta CARDLY_MAX_UPLOAD_MB) solo después de autenticar.
+        .route("/_anki/{method}", post(rpc::handle_anki_rpc))
         // Built-in Anki-compatible sync server (`/sync/*` & `/msync/*`)
         .nest("/sync", sync_server::collection_sync_router())
         .nest("/msync", sync_server::media_sync_router())

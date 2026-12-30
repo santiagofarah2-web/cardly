@@ -5,18 +5,30 @@
 //!
 //! Autenticación: cabecera `Authorization: Bearer <CARDLY_PUENTE_TOKEN>` (variable de entorno,
 //! mínimo 32 caracteres). El usuario es `CARDLY_PUENTE_USER` o, si falta, el primero configurado.
+//! El token se revisa antes de leer el cuerpo (ver `PuenteAuth`).
 //!
-//! - `GET  /api/puente/estado`: días transcurridos, hora del servidor, mazos.
+//! - `GET  /api/puente/estado`: días transcurridos, hora del servidor, mazos, FSRS y prompts.
 //! - `POST /api/puente/respaldo`: respaldo de la colección (antes del primer `aplicar`).
 //! - `POST /api/puente/subir-paquete`: cuerpo = `.apkg` (altas y notas editadas); usa el import de Anki.
+//! - `POST /api/puente/inventario`: qué cartas y archivos de media faltan acá.
+//! - `POST /api/puente/config`: FSRS, presets y límites por mazo del escritorio; crea los mazos que falten.
+//! - `PUT  /api/puente/media/{nombre}`: un archivo de media.
+//! - `PUT  /api/puente/prompts`: prompts de los addons de escritorio (ver prompts.rs).
 //! - `POST /api/puente/aplicar`: estado de cartas y revlog desde el escritorio.
 //! - `POST /api/puente/cambios`: cartas, revlog y notas cambiadas en Cardly.
 //! - `POST /api/puente/exportar-notas`: `.apkg` con las notas pedidas (sin scheduling).
 //!
 //! Conflicto de cartas: gana el lado con el último repaso; `mtime` solo desempata (ver `decide`).
 
+use std::collections::BTreeSet;
 use std::collections::HashMap;
+use std::collections::HashSet;
+use std::path::Path;
+use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::time::Duration;
+use std::time::Instant;
 use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
 
@@ -25,17 +37,35 @@ use anki_proto::cards::CardId;
 use anki_proto::cards::FsrsMemoryState;
 use anki_proto::cards::UpdateCardsRequest;
 use anki_proto::collection::CreateBackupRequest;
+use anki_proto::collection::OpChanges;
+use anki_proto::collection::OpChangesWithId;
+use anki_proto::config::SetConfigJsonRequest;
+use anki_proto::decks::deck;
+use anki_proto::decks::Deck;
+use anki_proto::decks::DeckId;
+use anki_proto::decks::DeckNames;
+use anki_proto::decks::GetDeckNamesRequest;
+use anki_proto::decks::RenameDeckRequest;
+use anki_proto::generic;
 use anki_proto::import_export::export_limit;
 use anki_proto::import_export::ExportAnkiPackageOptions;
 use anki_proto::import_export::ExportAnkiPackageRequest;
 use anki_proto::import_export::ExportLimit;
 use anki_proto::import_export::ImportAnkiPackageOptions;
 use anki_proto::import_export::ImportAnkiPackageRequest;
+use anki_proto::import_export::ImportResponse;
 use anki_proto::scheduler::SchedTimingTodayResponse;
+use anki_proto::search::SearchRequest;
+use anki_proto::search::SearchResponse;
+use anyhow::anyhow;
 use axum::body::Body;
 use axum::body::Bytes;
+use axum::body::HttpBody;
+use axum::extract::FromRequestParts;
+use axum::extract::Path as UrlPath;
 use axum::extract::State;
 use axum::http::header;
+use axum::http::request::Parts;
 use axum::http::HeaderMap;
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
@@ -45,13 +75,37 @@ use prost::Message;
 use rusqlite::Connection;
 use serde::Deserialize;
 use serde::Serialize;
+use serde_json::Value;
+use sha2::Digest;
+use sha2::Sha256;
+use tokio::io::AsyncWriteExt;
 
 use crate::auth::constant_time_eq;
+use crate::comentarios::rpc;
+use crate::prompts;
 use crate::rpc::call_rslib_method;
+use crate::rpc::decode_backend_error;
+use crate::user_runtime::Exclusiva;
 use crate::user_runtime::UserRuntime;
 use crate::AppState;
 
 const DECK_SEP: char = '\u{1f}';
+
+/// Un respaldo del puente sirve para todos los lotes que lleguen dentro de este plazo.
+const RESPALDO_VIGENTE: Duration = Duration::from_secs(30 * 60);
+
+/// Claves de configuración de la colección que se copian del escritorio.
+const CLAVES_COL: &[&str] = &[
+    "fsrs",
+    "rollover",
+    "localOffset",
+    "fsrsShortTermWithStepsEnabled",
+    "applyAllParentLimits",
+    "newCardsIgnoreReviewLimit",
+    "loadBalancerEnabled",
+    "newSpread",
+    "collapseTime",
+];
 
 fn err(status: StatusCode, msg: impl Into<String>) -> Response {
     (status, Json(serde_json::json!({ "error": msg.into() }))).into_response()
@@ -104,13 +158,46 @@ fn runtime_for(state: &AppState, headers: &HeaderMap) -> Result<Arc<UserRuntime>
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
 }
 
+fn fallo(e: impl ToString) -> Response {
+    err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
+}
+
+/// Token del puente. Al ser un extractor de cabeceras, responde 401 sin leer el cuerpo.
+pub struct PuenteAuth(pub Arc<UserRuntime>);
+
+impl FromRequestParts<Arc<AppState>> for PuenteAuth {
+    type Rejection = Response;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &Arc<AppState>,
+    ) -> Result<Self, Self::Rejection> {
+        runtime_for(state, &parts.headers).map(PuenteAuth)
+    }
+}
+
 async fn days_elapsed(state: &AppState, rt: &Arc<UserRuntime>) -> Result<i64, Response> {
-    let out = call_rslib_method(state, rt, "schedTimingToday", Vec::new())
+    let r: SchedTimingTodayResponse = rpc(state, rt, "schedTimingToday", generic::Empty {})
         .await
-        .map_err(|(s, m)| err(s, m))?;
-    let r = SchedTimingTodayResponse::decode(out.as_slice())
-        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        .map_err(fallo)?;
     Ok(r.days_elapsed as i64)
+}
+
+/// RPC dentro de una sección exclusiva.
+fn rpc_exclusivo<M: Message + Default>(
+    state: &AppState,
+    ex: &Exclusiva<'_>,
+    metodo: &str,
+    req: impl Message,
+) -> anyhow::Result<M> {
+    let target = state
+        .rpc
+        .lookup(metodo)
+        .ok_or_else(|| anyhow!("RPC desconocido: {metodo}"))?;
+    let out = ex
+        .run_service_method(target.service, target.method, &req.encode_to_vec())
+        .map_err(|b| anyhow!("{metodo}: {}", decode_backend_error(&b)))?;
+    Ok(M::decode(out.as_slice())?)
 }
 
 // ---------------------------------------------------------------------------
@@ -215,6 +302,9 @@ pub struct CartaJson {
     /// Máximo común del último ciclo (solo lo usa quien recibe la decisión).
     #[serde(default)]
     pub rev_sync: i64,
+    /// Nombre completo del mazo en el escritorio. Si falta, la carta no cambia de mazo.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mazo: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -270,6 +360,7 @@ fn card_to_json(c: &Card, max_rev: i64) -> CartaJson {
         mtime_secs: c.mtime_secs,
         max_rev,
         rev_sync: 0,
+        mazo: None,
     }
 }
 
@@ -300,13 +391,16 @@ fn apply_state(local: &mut Card, inc: &CartaJson, src_today: i64, dst_today: i64
             inc.queue
         };
     }
-    local.memory_state = inc.memory_state.as_ref().map(|m| FsrsMemoryState {
-        stability: m.stability,
-        difficulty: m.difficulty,
-    });
-    local.desired_retention = inc.desired_retention;
-    local.decay = inc.decay;
-    local.last_review_time_secs = inc.last_review_time_secs;
+    // Protección de datos: un `memory_state` vacío nunca pisa uno existente.
+    if inc.memory_state.is_some() || local.memory_state.is_none() {
+        local.memory_state = inc.memory_state.as_ref().map(|m| FsrsMemoryState {
+            stability: m.stability,
+            difficulty: m.difficulty,
+        });
+        local.desired_retention = inc.desired_retention;
+        local.decay = inc.decay;
+    }
+    local.last_review_time_secs = inc.last_review_time_secs.or(local.last_review_time_secs);
     local.custom_data = inc.custom_data.clone();
 }
 
@@ -351,84 +445,165 @@ fn card_scope(ids: &[i64]) -> String {
 // Handlers
 // ---------------------------------------------------------------------------
 
-pub async fn estado_handler(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    let rt = match runtime_for(&state, &headers) {
-        Ok(r) => r,
-        Err(e) => return e,
-    };
-    let today = match days_elapsed(&state, &rt).await {
-        Ok(d) => d,
-        Err(e) => return e,
-    };
-    let col_path = rt.col_path.clone();
-    let decks = rt
-        .with_closed_collection(move |_| {
-            let conn = Connection::open_with_flags(&col_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-            let mut stmt = conn.prepare("SELECT id, name FROM decks")?;
-            let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
-            let mut v = Vec::new();
-            for row in rows {
-                let (id, name) = row?;
-                v.push(serde_json::json!({ "id": id, "nombre": name.replace(DECK_SEP, "::") }));
-            }
-            Ok(v)
-        })
-        .await;
-    match decks {
-        Ok(d) => Json(serde_json::json!({
-            "server_time": now_secs(),
-            "days_elapsed": today,
-            "version": env!("CARGO_PKG_VERSION"),
-            "mazos": d,
-        }))
-        .into_response(),
-        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+pub async fn estado_handler(PuenteAuth(rt): PuenteAuth, State(state): State<Arc<AppState>>) -> Response {
+    match estado(&state, &rt).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => e,
     }
 }
 
-pub async fn respaldo_handler(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    let rt = match runtime_for(&state, &headers) {
-        Ok(r) => r,
-        Err(e) => return e,
+/// Todo por RPC: consultar el estado no cierra la colección.
+async fn estado(state: &AppState, rt: &Arc<UserRuntime>) -> Result<Value, Response> {
+    let today = days_elapsed(state, rt).await?;
+    let req = GetDeckNamesRequest {
+        skip_empty_default: false,
+        include_filtered: true,
     };
-    let mut payload = Vec::new();
-    CreateBackupRequest {
+    let decks: DeckNames = rpc(state, rt, "getDeckNames", req).await.map_err(fallo)?;
+    let mazos: Vec<Value> = decks
+        .entries
+        .iter()
+        .map(|d| serde_json::json!({ "id": d.id, "nombre": d.name }))
+        .collect();
+    let fsrs = match rpc::<generic::Json>(state, rt, "getConfigJson", generic::String { val: "fsrs".into() }).await {
+        Ok(j) => serde_json::from_slice::<bool>(&j.json).unwrap_or(false),
+        // La clave no existe hasta que alguien la escribe.
+        Err(m) if m.contains("No such value") => false,
+        Err(m) => return Err(fallo(m)),
+    };
+    Ok(serde_json::json!({
+        "server_time": now_secs(),
+        "days_elapsed": today,
+        "version": env!("CARGO_PKG_VERSION"),
+        "mazos": mazos,
+        "fsrs": fsrs,
+        "prompts": prompts::hashes(rt),
+        "capacidades": ["inventario", "config", "media", "prompts", "mazo"],
+    }))
+}
+
+/// Pide un respaldo. `false` si rslib no hizo uno porque nada cambió desde el anterior.
+async fn respaldar(state: &AppState, rt: &Arc<UserRuntime>) -> Result<bool, Response> {
+    let req = CreateBackupRequest {
         backup_folder: rt.backups_dir.to_string_lossy().to_string(),
         force: true,
         wait_for_completion: true,
-    }
-    .encode(&mut payload)
-    .unwrap();
-    match call_rslib_method(&state, &rt, "createBackup", payload).await {
-        Ok(_) => {
-            crate::files::prune_old_backups(&rt.backups_dir, 50);
-            Json(serde_json::json!({ "ok": true, "timestamp": now_secs() })).into_response()
-        }
-        Err((s, m)) => err(s, m),
+    };
+    let creado: generic::Bool = rpc(state, rt, "createBackup", req).await.map_err(fallo)?;
+    crate::files::prune_old_backups(&rt.backups_dir, 50);
+    *rt.respaldo_puente.lock().unwrap() = Some(Instant::now());
+    Ok(creado.val)
+}
+
+pub async fn respaldo_handler(PuenteAuth(rt): PuenteAuth, State(state): State<Arc<AppState>>) -> Response {
+    match respaldar(&state, &rt).await {
+        Ok(_) => Json(serde_json::json!({ "ok": true, "timestamp": now_secs() })).into_response(),
+        Err(e) => e,
     }
 }
 
-pub async fn subir_paquete_handler(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Response {
-    let rt = match runtime_for(&state, &headers) {
-        Ok(r) => r,
-        Err(e) => return e,
+/// Borra el archivo al soltarse: tras un error, un 409 o si el cliente corta a mitad de la subida.
+struct Temporal(PathBuf);
+
+impl Drop for Temporal {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Escribe el cuerpo a disco a medida que llega. Devuelve el tamaño y el SHA-256.
+async fn guardar_stream(mut body: Body, path: &Path, max: usize) -> Result<(usize, String), Response> {
+    let io = |e: std::io::Error| fallo(format!("No se pudo guardar el paquete: {e}"));
+    let mut file = tokio::fs::File::create(path).await.map_err(io)?;
+    let mut sha = Sha256::new();
+    let mut total = 0usize;
+    while let Some(frame) = std::future::poll_fn(|cx| Pin::new(&mut body).poll_frame(cx)).await {
+        let frame = frame.map_err(|e| err(StatusCode::BAD_REQUEST, format!("Se cortó la subida: {e}")))?;
+        let Ok(data) = frame.into_data() else {
+            continue;
+        };
+        total += data.len();
+        if total > max {
+            return Err(err(StatusCode::PAYLOAD_TOO_LARGE, "El paquete supera CARDLY_MAX_UPLOAD_MB"));
+        }
+        sha.update(&data);
+        file.write_all(&data).await.map_err(io)?;
+    }
+    file.flush().await.map_err(io)?;
+    Ok((total, hex::encode(sha.finalize())))
+}
+
+async fn buscar_cartas(state: &AppState, rt: &Arc<UserRuntime>, search: String) -> Result<HashSet<i64>, Response> {
+    let req = SearchRequest { search, order: None };
+    let r: SearchResponse = rpc(state, rt, "searchCards", req).await.map_err(fallo)?;
+    Ok(r.ids.into_iter().collect())
+}
+
+fn nombres_media(dir: &Path) -> HashSet<String> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return HashSet::new();
     };
-    if body.is_empty() {
-        return err(StatusCode::BAD_REQUEST, "Cuerpo vacío: se espera un .apkg");
+    entries
+        .flatten()
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|n| !n.starts_with('.'))
+        .collect()
+}
+
+/// Deduplica y anota en `media.db` solo los archivos que no estaban antes.
+async fn registrar_media(rt: &Arc<UserRuntime>, antes: HashSet<String>) -> Result<usize, Response> {
+    let rt = rt.clone();
+    tokio::task::spawn_blocking(move || {
+        let ahora = nombres_media(&rt.media_dir);
+        let mut nuevos = 0;
+        for nombre in ahora.difference(&antes) {
+            let _ = crate::cas::deduplicate_file_in_place(&rt.base_data_dir, &rt.media_dir.join(nombre));
+            rt.media_sync.lock().unwrap().record_web_file_added(nombre);
+            nuevos += 1;
+        }
+        nuevos
+    })
+    .await
+    .map_err(fallo)
+}
+
+/// El import deja en un mazo filtrado las cartas que venían así; acá se devuelven a su mazo.
+async fn vaciar_filtrados(
+    state: &AppState,
+    rt: &Arc<UserRuntime>,
+    nuevas: &HashSet<i64>,
+) -> Result<(), Response> {
+    let filtradas = buscar_cartas(state, rt, "deck:filtered".into()).await?;
+    let mut mazos = BTreeSet::new();
+    let importadas: Vec<i64> = filtradas.intersection(nuevas).copied().collect();
+    for cid in importadas {
+        let card: Card = rpc(state, rt, "getCard", CardId { cid }).await.map_err(fallo)?;
+        mazos.insert(card.deck_id);
     }
-    let mut rnd = [0u8; 8];
-    rand::fill(&mut rnd);
-    let name = format!("puente_{}.apkg", hex::encode(rnd));
-    let path = rt.tmp_dir.join(&name);
-    if let Err(e) = tokio::fs::write(&path, &body).await {
-        return err(StatusCode::INTERNAL_SERVER_ERROR, format!("No se pudo guardar el paquete: {e}"));
+    for did in mazos {
+        call_rslib_method(state, rt, "emptyFilteredDeck", DeckId { did }.encode_to_vec())
+            .await
+            .map_err(|(s, m)| err(s, m))?;
     }
+    Ok(())
+}
+
+async fn importar(state: &AppState, rt: &Arc<UserRuntime>, paquete: &Path) -> Result<Value, Response> {
+    let reciente = rt
+        .respaldo_puente
+        .lock()
+        .unwrap()
+        .is_some_and(|t| t.elapsed() < RESPALDO_VIGENTE);
+    // Sin respaldo no se importa: `?` corta acá.
+    let respaldo = if !reciente && respaldar(state, rt).await? {
+        "creado"
+    } else {
+        "reciente"
+    };
+    let antes = buscar_cartas(state, rt, String::new()).await?;
+    let media_antes = nombres_media(&rt.media_dir);
     let req = ImportAnkiPackageRequest {
-        package_path: name,
+        package_path: paquete.to_string_lossy().to_string(),
         options: Some(ImportAnkiPackageOptions {
             merge_notetypes: true,
             // 0 = IF_NEWER (ver import_export.proto)
@@ -438,13 +613,256 @@ pub async fn subir_paquete_handler(
             with_deck_configs: true,
         }),
     };
-    let resp = crate::rpc::handle_import_apkg(&state, &rt, &req.encode_to_vec()).await;
-    let _ = tokio::fs::remove_file(&path).await;
-    if resp.status().is_success() {
-        Json(serde_json::json!({ "ok": true })).into_response()
-    } else {
-        resp
+    let salida = call_rslib_method(state, rt, "importAnkiPackage", req.encode_to_vec()).await;
+    // La media se anota aunque el import falle: los archivos pueden haber quedado copiados.
+    let media_nuevos = registrar_media(rt, media_antes).await?;
+    let salida = salida.map_err(|(s, m)| err(s, m))?;
+    let log = ImportResponse::decode(salida.as_slice())
+        .map_err(fallo)?
+        .log
+        .unwrap_or_default();
+    let despues = buscar_cartas(state, rt, String::new()).await?;
+    let nuevas: HashSet<i64> = despues.difference(&antes).copied().collect();
+    vaciar_filtrados(state, rt, &nuevas).await?;
+    Ok(serde_json::json!({
+        "ok": true,
+        "respaldo": respaldo,
+        "notas": {
+            "encontradas": log.found_notes,
+            "nuevas": log.new.len(),
+            "actualizadas": log.updated.len(),
+            "duplicadas": log.duplicate.len(),
+            "en_conflicto": log.conflicting.len(),
+            "primer_campo": log.first_field_match.len(),
+            "sin_tipo": log.missing_notetype.len(),
+            "sin_mazo": log.missing_deck.len(),
+            "campo_vacio": log.empty_first_field.len(),
+        },
+        "cartas": { "antes": antes.len(), "despues": despues.len() },
+        "media_nuevos": media_nuevos,
+    }))
+}
+
+pub async fn subir_paquete_handler(
+    PuenteAuth(rt): PuenteAuth,
+    State(state): State<Arc<AppState>>,
+    body: Body,
+) -> Response {
+    let mut rnd = [0u8; 8];
+    rand::fill(&mut rnd);
+    let paquete = Temporal(rt.tmp_dir.join(format!("puente_{}.apkg", hex::encode(rnd))));
+    let (bytes, sha256) = match guardar_stream(body, &paquete.0, state.config.max_upload_bytes).await {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    if bytes == 0 {
+        return err(StatusCode::BAD_REQUEST, "Cuerpo vacío: se espera un .apkg");
     }
+    let Ok(candado) = rt.import_lock.clone().try_lock_owned() else {
+        return err(StatusCode::CONFLICT, "Hay otro import en curso");
+    };
+    // Tarea aparte: si el cliente se desconecta, el import y la media terminan igual.
+    let tarea = tokio::spawn(async move {
+        let _candado = candado;
+        // El paquete entero pasa a la tarea: se borra cuando ella termina.
+        let paquete = paquete;
+        importar(&state, &rt, &paquete.0).await
+    });
+    match tarea.await {
+        Ok(Ok(mut v)) => {
+            v["bytes"] = bytes.into();
+            v["sha256"] = sha256.into();
+            Json(v).into_response()
+        }
+        Ok(Err(e)) => e,
+        Err(e) => fallo(e),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct InventarioReq {
+    #[serde(default)]
+    pub card_ids: Vec<i64>,
+    #[serde(default)]
+    pub media: Vec<String>,
+}
+
+/// Un nombre de media es un solo componente de ruta y no está oculto.
+fn nombre_media_valido(nombre: &str) -> bool {
+    !nombre.is_empty() && !nombre.starts_with('.') && !nombre.contains(['/', '\\', '\0'])
+}
+
+pub async fn inventario_handler(
+    PuenteAuth(rt): PuenteAuth,
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<InventarioReq>,
+) -> Response {
+    let mut presentes: HashSet<i64> = HashSet::new();
+    for trozo in req.card_ids.chunks(1000) {
+        match buscar_cartas(&state, &rt, format!("cid:{}", in_list(trozo))).await {
+            Ok(ids) => presentes.extend(ids),
+            Err(e) => return e,
+        }
+    }
+    let faltan_cartas: Vec<i64> = req
+        .card_ids
+        .iter()
+        .copied()
+        .filter(|id| !presentes.contains(id))
+        .collect();
+    let faltan_media: Vec<&String> = req
+        .media
+        .iter()
+        .filter(|n| !(nombre_media_valido(n) && rt.media_dir.join(n.as_str()).is_file()))
+        .collect();
+    Json(serde_json::json!({ "faltan_cartas": faltan_cartas, "faltan_media": faltan_media }))
+        .into_response()
+}
+
+#[derive(Debug, Deserialize)]
+pub struct MazoConfig {
+    pub nombre: String,
+    /// Id del preset; si falta no se cambia.
+    #[serde(default)]
+    pub conf: Value,
+    /// Límites propios del mazo, como en el JSON de mazos de Anki; `null` = sin límite propio.
+    #[serde(default, rename = "newLimit")]
+    pub new_limit: Value,
+    #[serde(default, rename = "reviewLimit")]
+    pub review_limit: Value,
+    /// Porcentaje entero (90 = 0,90).
+    #[serde(default, rename = "desiredRetention")]
+    pub desired_retention: Value,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ConfigReq {
+    #[serde(default)]
+    pub col: serde_json::Map<String, Value>,
+    #[serde(default)]
+    pub presets: Vec<Value>,
+    #[serde(default)]
+    pub mazos: Vec<MazoConfig>,
+}
+
+pub async fn config_handler(
+    PuenteAuth(rt): PuenteAuth,
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<ConfigReq>,
+) -> Response {
+    match aplicar_config(&state, &rt, req).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => e,
+    }
+}
+
+async fn aplicar_config(state: &Arc<AppState>, rt: &Arc<UserRuntime>, req: ConfigReq) -> Result<Value, Response> {
+    let mut claves = 0;
+    for (key, value) in &req.col {
+        if value.is_null() || !CLAVES_COL.contains(&key.as_str()) {
+            continue;
+        }
+        let payload = SetConfigJsonRequest {
+            key: key.clone(),
+            value_json: value.to_string().into_bytes(),
+            undoable: false,
+        };
+        call_rslib_method(state, rt, "setConfigJson", payload.encode_to_vec())
+            .await
+            .map_err(|(s, m)| err(s, m))?;
+        claves += 1;
+    }
+    for preset in &req.presets {
+        let payload = generic::Json {
+            json: preset.to_string().into_bytes(),
+        };
+        call_rslib_method(state, rt, "addOrUpdateDeckConfigLegacy", payload.encode_to_vec())
+            .await
+            .map_err(|(s, m)| err(s, m))?;
+    }
+    let mut mazos = 0;
+    for mazo in &req.mazos {
+        // Lo que falte se crea acá, antes del import y de `aplicar`: así nace con su preset.
+        let (estado, nombre) = (state.clone(), mazo.nombre.clone());
+        let did = rt
+            .with_exclusive(move |ex| buscar_o_crear_mazo(&estado, ex, &nombre))
+            .await
+            .map_err(fallo)?;
+        let actual: generic::Json = rpc(state, rt, "getDeckLegacy", DeckId { did }).await.map_err(fallo)?;
+        let mut legado: Value = serde_json::from_slice(&actual.json).map_err(fallo)?;
+        if !mazo.conf.is_null() {
+            legado["conf"] = mazo.conf.clone();
+        }
+        legado["newLimit"] = mazo.new_limit.clone();
+        legado["reviewLimit"] = mazo.review_limit.clone();
+        legado["desiredRetention"] = mazo.desired_retention.clone();
+        let payload = generic::Json {
+            json: legado.to_string().into_bytes(),
+        };
+        call_rslib_method(state, rt, "updateDeckLegacy", payload.encode_to_vec())
+            .await
+            .map_err(|(s, m)| err(s, m))?;
+        mazos += 1;
+    }
+    Ok(serde_json::json!({
+        "claves": claves,
+        "presets": req.presets.len(),
+        "mazos": mazos,
+        "mazos_no_encontrados": [],
+    }))
+}
+
+pub async fn media_handler(
+    PuenteAuth(rt): PuenteAuth,
+    UrlPath(nombre): UrlPath<String>,
+    body: Bytes,
+) -> Response {
+    if !nombre_media_valido(&nombre) {
+        return err(StatusCode::BAD_REQUEST, "Nombre de archivo no permitido");
+    }
+    let res = tokio::task::spawn_blocking(move || {
+        let destino = rt.media_dir.join(&nombre);
+        crate::cas::store_media_deduplicated(&rt.base_data_dir, &destino, &body)?;
+        rt.media_sync.lock().unwrap().record_web_file_added(&nombre);
+        std::io::Result::Ok(())
+    })
+    .await;
+    match res {
+        Ok(Ok(())) => Json(serde_json::json!({ "ok": true })).into_response(),
+        Ok(Err(e)) => fallo(e),
+        Err(e) => fallo(e),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PromptEnviado {
+    pub clave: String,
+    #[serde(default)]
+    pub nombre: String,
+    pub texto: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PromptsReq {
+    pub prompts: Vec<PromptEnviado>,
+}
+
+pub async fn prompts_handler(PuenteAuth(rt): PuenteAuth, Json(req): Json<PromptsReq>) -> Response {
+    // Se revisan todos antes de guardar el primero.
+    for p in &req.prompts {
+        if !prompts::CLAVES.contains(&p.clave.as_str()) || p.texto.trim().is_empty() {
+            return err(
+                StatusCode::BAD_REQUEST,
+                format!("Prompt con clave desconocida o texto vacío: {}", p.clave),
+            );
+        }
+    }
+    for p in &req.prompts {
+        if let Err(e) = prompts::guardar(&rt, &p.clave, &p.nombre, &p.texto) {
+            return fallo(e);
+        }
+    }
+    Json(serde_json::json!({ "guardados": req.prompts.len() })).into_response()
 }
 
 #[derive(Debug, Deserialize)]
@@ -453,14 +871,10 @@ pub struct ExportarReq {
 }
 
 pub async fn exportar_notas_handler(
+    PuenteAuth(rt): PuenteAuth,
     State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
     Json(req): Json<ExportarReq>,
 ) -> Response {
-    let rt = match runtime_for(&state, &headers) {
-        Ok(r) => r,
-        Err(e) => return e,
-    };
     let mut rnd = [0u8; 8];
     rand::fill(&mut rnd);
     let out_path = rt.tmp_dir.join(format!("puente_exp_{}.apkg", hex::encode(rnd)));
@@ -503,186 +917,167 @@ pub struct CambiosReq {
 }
 
 pub async fn cambios_handler(
+    PuenteAuth(rt): PuenteAuth,
     State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
     Json(req): Json<CambiosReq>,
 ) -> Response {
-    let rt = match runtime_for(&state, &headers) {
-        Ok(r) => r,
-        Err(e) => return e,
-    };
-    let today = match days_elapsed(&state, &rt).await {
-        Ok(d) => d,
-        Err(e) => return e,
-    };
+    // La hora se toma antes de leer: un repaso hecho durante la lectura entra en el ciclo siguiente.
+    let server_time = now_secs();
     let col_path = rt.col_path.clone();
-    let desde = req.desde;
-    let mazos = req.mazos.clone();
-    let sql = rt
-        .with_closed_collection(move |_| {
-            let conn = Connection::open_with_flags(&col_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-            let decks = deck_ids_for(&conn, &mazos)?;
-            let ids: Vec<i64> = decks.iter().map(|d| d.0).collect();
-            let scope = card_scope(&ids);
-            let desde_ms = desde * 1000;
-
-            let mut cards: Vec<(i64, i64)> = Vec::new();
-            {
-                let q = format!(
-                    "SELECT id, COALESCE((SELECT MAX(r.id) FROM revlog r WHERE r.cid = cards.id), 0) \
-                     FROM cards WHERE {scope} AND (mod >= ?1 OR EXISTS \
-                     (SELECT 1 FROM revlog r WHERE r.cid = cards.id AND r.id > ?2))"
-                );
-                let mut stmt = conn.prepare(&q)?;
-                let rows = stmt.query_map(rusqlite::params![desde, desde_ms], |r| {
-                    Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
-                })?;
-                for row in rows {
-                    cards.push(row?);
-                }
-            }
-            let mut revlog: Vec<RevlogJson> = Vec::new();
-            {
-                let q = format!(
-                    "SELECT id, cid, ease, ivl, lastIvl, factor, time, type FROM revlog \
-                     WHERE id > ?1 AND cid IN (SELECT id FROM cards WHERE {scope})"
-                );
-                let mut stmt = conn.prepare(&q)?;
-                let rows = stmt.query_map(rusqlite::params![desde_ms], |r| {
-                    Ok(RevlogJson {
-                        id: r.get(0)?,
-                        cid: r.get(1)?,
-                        ease: r.get(2)?,
-                        ivl: r.get(3)?,
-                        last_ivl: r.get(4)?,
-                        factor: r.get(5)?,
-                        time: r.get(6)?,
-                        kind: r.get(7)?,
-                    })
-                })?;
-                for row in rows {
-                    revlog.push(row?);
-                }
-            }
-            let mut notas: Vec<serde_json::Value> = Vec::new();
-            {
-                let q = format!(
-                    "SELECT DISTINCT n.id, n.guid, n.mod FROM notes n JOIN cards cards ON cards.nid = n.id \
-                     WHERE {scope} AND n.mod >= ?1"
-                );
-                let mut stmt = conn.prepare(&q)?;
-                let rows = stmt.query_map(rusqlite::params![desde], |r| {
-                    Ok(serde_json::json!({
-                        "note_id": r.get::<_, i64>(0)?,
-                        "guid": r.get::<_, String>(1)?,
-                        "mtime": r.get::<_, i64>(2)?,
-                    }))
-                })?;
-                for row in rows {
-                    notas.push(row?);
-                }
-            }
-            let mazos_out: Vec<serde_json::Value> = decks
-                .iter()
-                .map(|(id, n)| serde_json::json!({ "id": id, "nombre": n }))
-                .collect();
-            Ok((cards, revlog, notas, mazos_out))
-        })
+    let res = rt
+        .with_exclusive(move |ex| cambios(&state, ex, &col_path, server_time, &req))
         .await;
-    let (cards, revlog, notas, mazos_out) = match sql {
-        Ok(v) => v,
-        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
-    };
+    match res {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => fallo(e),
+    }
+}
 
+/// SQL y `getCard` bajo el mismo candado, para que estado y revlog correspondan.
+fn cambios(
+    state: &AppState,
+    ex: &mut Exclusiva<'_>,
+    col_path: &Path,
+    server_time: i64,
+    req: &CambiosReq,
+) -> anyhow::Result<Value> {
+    let timing: SchedTimingTodayResponse = rpc_exclusivo(state, ex, "schedTimingToday", generic::Empty {})?;
+    let (cards, revlog, notas, mazos_out) = ex.cerrada(|| leer_cambios(col_path, req.desde, &req.mazos))?;
     let mut cartas = Vec::with_capacity(cards.len());
     for (cid, max_rev) in cards {
-        let out = match call_rslib_method(&state, &rt, "getCard", CardId { cid }.encode_to_vec()).await {
-            Ok(o) => o,
-            Err((s, m)) => return err(s, m),
-        };
-        let card = match Card::decode(out.as_slice()) {
-            Ok(c) => c,
-            Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
-        };
+        let card: Card = rpc_exclusivo(state, ex, "getCard", CardId { cid })?;
         cartas.push(card_to_json(&card, max_rev));
     }
-    Json(serde_json::json!({
-        "server_time": now_secs(),
-        "days_elapsed": today,
+    Ok(serde_json::json!({
+        "server_time": server_time,
+        "days_elapsed": timing.days_elapsed,
         "mazos": mazos_out,
         "cartas": cartas,
         "revlog": revlog,
         "notas": notas,
     }))
-    .into_response()
+}
+
+/// Cartas cambiadas (id, `max_rev`), revlog, notas y mazos.
+type Cambios = (Vec<(i64, i64)>, Vec<RevlogJson>, Vec<Value>, Vec<Value>);
+
+fn leer_cambios(col_path: &Path, desde: i64, mazos: &[String]) -> anyhow::Result<Cambios> {
+    let conn = Connection::open_with_flags(col_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let decks = deck_ids_for(&conn, mazos)?;
+    let ids: Vec<i64> = decks.iter().map(|d| d.0).collect();
+    let scope = card_scope(&ids);
+    let desde_ms = desde * 1000;
+
+    let mut cards: Vec<(i64, i64)> = Vec::new();
+    {
+        let q = format!(
+            "SELECT id, COALESCE((SELECT MAX(r.id) FROM revlog r WHERE r.cid = cards.id), 0) \
+             FROM cards WHERE {scope} AND (mod >= ?1 OR EXISTS \
+             (SELECT 1 FROM revlog r WHERE r.cid = cards.id AND r.id > ?2))"
+        );
+        let mut stmt = conn.prepare(&q)?;
+        let rows = stmt.query_map(rusqlite::params![desde, desde_ms], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+        })?;
+        for row in rows {
+            cards.push(row?);
+        }
+    }
+    let mut revlog: Vec<RevlogJson> = Vec::new();
+    {
+        let q = format!(
+            "SELECT id, cid, ease, ivl, lastIvl, factor, time, type FROM revlog \
+             WHERE id > ?1 AND cid IN (SELECT id FROM cards WHERE {scope})"
+        );
+        let mut stmt = conn.prepare(&q)?;
+        let rows = stmt.query_map(rusqlite::params![desde_ms], |r| {
+            Ok(RevlogJson {
+                id: r.get(0)?,
+                cid: r.get(1)?,
+                ease: r.get(2)?,
+                ivl: r.get(3)?,
+                last_ivl: r.get(4)?,
+                factor: r.get(5)?,
+                time: r.get(6)?,
+                kind: r.get(7)?,
+            })
+        })?;
+        for row in rows {
+            revlog.push(row?);
+        }
+    }
+    let mut notas: Vec<serde_json::Value> = Vec::new();
+    {
+        let q = format!(
+            "SELECT DISTINCT n.id, n.guid, n.mod FROM notes n JOIN cards cards ON cards.nid = n.id \
+             WHERE {scope} AND n.mod >= ?1"
+        );
+        let mut stmt = conn.prepare(&q)?;
+        let rows = stmt.query_map(rusqlite::params![desde], |r| {
+            Ok(serde_json::json!({
+                "note_id": r.get::<_, i64>(0)?,
+                "guid": r.get::<_, String>(1)?,
+                "mtime": r.get::<_, i64>(2)?,
+            }))
+        })?;
+        for row in rows {
+            notas.push(row?);
+        }
+    }
+    let mazos_out: Vec<Value> = decks
+        .iter()
+        .map(|(id, n)| serde_json::json!({ "id": id, "nombre": n }))
+        .collect();
+    Ok((cards, revlog, notas, mazos_out))
 }
 
 pub async fn aplicar_handler(
+    PuenteAuth(rt): PuenteAuth,
     State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
     Json(req): Json<AplicarReq>,
 ) -> Response {
-    let rt = match runtime_for(&state, &headers) {
-        Ok(r) => r,
-        Err(e) => return e,
-    };
-    let dst_today = match days_elapsed(&state, &rt).await {
-        Ok(d) => d,
-        Err(e) => return e,
-    };
-    let src_today = req.days_elapsed;
+    let col_path = rt.col_path.clone();
+    let res = rt
+        .with_exclusive(move |ex| aplicar(&state, ex, &col_path, &req))
+        .await;
+    match res {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => fallo(e),
+    }
+}
+
+/// Todo bajo un solo candado: un repaso web no puede colarse entre decidir y escribir.
+fn aplicar(
+    state: &AppState,
+    ex: &mut Exclusiva<'_>,
+    col_path: &Path,
+    req: &AplicarReq,
+) -> anyhow::Result<Value> {
+    let timing: SchedTimingTodayResponse = rpc_exclusivo(state, ex, "schedTimingToday", generic::Empty {})?;
+    let dst_today = timing.days_elapsed as i64;
+    // Cartas que menciona el escritorio, por estado o por revlog.
+    let ids: BTreeSet<i64> = req
+        .cartas
+        .iter()
+        .map(|c| c.id)
+        .chain(req.revlog.iter().map(|r| r.cid))
+        .collect();
 
     // Paso A: decidir con el estado del servidor ANTES de unir revlog, y unir revlog.
-    let col_path = rt.col_path.clone();
-    let ids: Vec<i64> = req.cartas.iter().map(|c| c.id).collect();
-    let revlog = req.revlog.clone();
-    let incoming: HashMap<i64, CartaJson> = req.cartas.iter().cloned().map(|c| (c.id, c)).collect();
-    let step_a = rt
-        .with_closed_collection(move |_| {
-            let conn = Connection::open(&col_path)?;
-            let mut server_state: HashMap<i64, (i64, i64)> = HashMap::new();
-            {
-                let mut stmt = conn.prepare(
-                    "SELECT mod, COALESCE((SELECT MAX(id) FROM revlog WHERE cid = ?1), 0) FROM cards WHERE id = ?1",
-                )?;
-                for id in &ids {
-                    let mut rows = stmt.query(rusqlite::params![id])?;
-                    if let Some(row) = rows.next()? {
-                        server_state.insert(*id, (row.get::<_, i64>(0)?, row.get::<_, i64>(1)?));
-                    }
-                }
-            }
-            let mut nuevos = 0usize;
-            {
-                let tx = conn.unchecked_transaction()?;
-                {
-                    let mut ins = tx.prepare(
-                        "INSERT OR IGNORE INTO revlog (id, cid, usn, ease, ivl, lastIvl, factor, time, type) \
-                         SELECT ?1, ?2, -1, ?3, ?4, ?5, ?6, ?7, ?8 WHERE EXISTS (SELECT 1 FROM cards WHERE id = ?2)",
-                    )?;
-                    for r in &revlog {
-                        nuevos += ins.execute(rusqlite::params![
-                            r.id, r.cid, r.ease, r.ivl, r.last_ivl, r.factor, r.time, r.kind
-                        ])?;
-                    }
-                }
-                tx.commit()?;
-            }
-            Ok((server_state, nuevos))
-        })
-        .await;
-    let (server_state, revlog_nuevos) = match step_a {
-        Ok(v) => v,
-        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
-    };
+    let (server_state, revlog_nuevos) = ex.cerrada(|| unir_revlog(col_path, &ids, &req.revlog))?;
 
     // Paso B: aplicar estado de las cartas donde gana el escritorio.
-    let mut ausentes = Vec::new();
+    let ausentes: Vec<i64> = ids
+        .iter()
+        .copied()
+        .filter(|id| !server_state.contains_key(id))
+        .collect();
+    let incoming: HashMap<i64, &CartaJson> = req.cartas.iter().map(|c| (c.id, c)).collect();
     let mut rechazadas = Vec::new();
     let mut to_update: Vec<Card> = Vec::new();
+    let mut destinos: HashMap<String, i64> = HashMap::new();
     for (id, inc) in &incoming {
         let Some((srv_mod, srv_rev)) = server_state.get(id) else {
-            ausentes.push(*id);
             continue;
         };
         let winner = decide(inc.rev_sync, inc.max_rev, inc.mtime_secs, *srv_rev, *srv_mod, true);
@@ -690,15 +1085,19 @@ pub async fn aplicar_handler(
             rechazadas.push(*id);
             continue;
         }
-        let out = match call_rslib_method(&state, &rt, "getCard", CardId { cid: *id }.encode_to_vec()).await {
-            Ok(o) => o,
-            Err((s, m)) => return err(s, m),
-        };
-        let mut card = match Card::decode(out.as_slice()) {
-            Ok(c) => c,
-            Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
-        };
-        apply_state(&mut card, inc, src_today, dst_today);
+        let mut card: Card = rpc_exclusivo(state, ex, "getCard", CardId { cid: *id })?;
+        apply_state(&mut card, inc, req.days_elapsed, dst_today);
+        if let Some(nombre) = inc.mazo.as_deref().filter(|n| !n.is_empty()) {
+            let did = match destinos.get(nombre) {
+                Some(d) => *d,
+                None => {
+                    let d = buscar_o_crear_mazo(state, ex, nombre)?;
+                    destinos.insert(nombre.to_string(), d);
+                    d
+                }
+            };
+            mover(&mut card, did);
+        }
         to_update.push(card);
     }
     let aplicadas_ids: Vec<i64> = to_update.iter().map(|c| c.id).collect();
@@ -706,35 +1105,97 @@ pub async fn aplicar_handler(
         let payload = UpdateCardsRequest {
             cards: to_update,
             skip_undo_entry: true,
-        }
-        .encode_to_vec();
-        if let Err((s, m)) = call_rslib_method(&state, &rt, "updateCards", payload).await {
-            return err(s, m);
-        }
+        };
+        rpc_exclusivo::<OpChanges>(state, ex, "updateCards", payload)?;
     }
 
     // Paso C: leer el `mod` resultante para el ledger anti-eco del escritorio.
-    let col_path = rt.col_path.clone();
-    let mods = rt
-        .with_closed_collection(move |_| {
-            let conn = Connection::open_with_flags(&col_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-            let mut out = Vec::new();
-            for id in &aplicadas_ids {
-                let m: i64 = conn.query_row("SELECT mod FROM cards WHERE id = ?1", rusqlite::params![id], |r| r.get(0))?;
-                out.push(Aplicada { id: *id, mod_nuevo: m });
+    let mut aplicadas = Vec::with_capacity(aplicadas_ids.len());
+    for cid in aplicadas_ids {
+        let card: Card = rpc_exclusivo(state, ex, "getCard", CardId { cid })?;
+        aplicadas.push(Aplicada { id: cid, mod_nuevo: card.mtime_secs });
+    }
+    Ok(serde_json::json!({
+        "aplicadas": aplicadas,
+        "rechazadas": rechazadas,
+        "ausentes": ausentes,
+        "revlog_nuevos": revlog_nuevos,
+    }))
+}
+
+/// Estado previo (`mod`, `max(revlog.id)`) de las cartas que existen, e inserción del revlog.
+fn unir_revlog(
+    col_path: &Path,
+    ids: &BTreeSet<i64>,
+    revlog: &[RevlogJson],
+) -> anyhow::Result<(HashMap<i64, (i64, i64)>, usize)> {
+    let conn = Connection::open(col_path)?;
+    let mut server_state = HashMap::new();
+    {
+        let mut stmt = conn.prepare(
+            "SELECT mod, COALESCE((SELECT MAX(id) FROM revlog WHERE cid = ?1), 0) FROM cards WHERE id = ?1",
+        )?;
+        for id in ids {
+            let mut rows = stmt.query(rusqlite::params![*id])?;
+            if let Some(row) = rows.next()? {
+                server_state.insert(*id, (row.get::<_, i64>(0)?, row.get::<_, i64>(1)?));
             }
-            Ok(out)
-        })
-        .await;
-    match mods {
-        Ok(aplicadas) => Json(serde_json::json!({
-            "aplicadas": aplicadas,
-            "rechazadas": rechazadas,
-            "ausentes": ausentes,
-            "revlog_nuevos": revlog_nuevos,
-        }))
-        .into_response(),
-        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        }
+    }
+    let mut nuevos = 0usize;
+    let tx = conn.unchecked_transaction()?;
+    {
+        let mut ins = tx.prepare(
+            "INSERT OR IGNORE INTO revlog (id, cid, usn, ease, ivl, lastIvl, factor, time, type) \
+             SELECT ?1, ?2, -1, ?3, ?4, ?5, ?6, ?7, ?8 WHERE EXISTS (SELECT 1 FROM cards WHERE id = ?2)",
+        )?;
+        for r in revlog {
+            nuevos += ins.execute(rusqlite::params![
+                r.id, r.cid, r.ease, r.ivl, r.last_ivl, r.factor, r.time, r.kind
+            ])?;
+        }
+    }
+    tx.commit()?;
+    Ok((server_state, nuevos))
+}
+
+/// Id del mazo normal `nombre`, creándolo si falta. Manda el escritorio: si acá un mazo filtrado
+/// ocupa ese nombre o el de un padre, se le cambia el nombre (conserva sus cartas).
+fn buscar_o_crear_mazo(state: &AppState, ex: &Exclusiva<'_>, nombre: &str) -> anyhow::Result<i64> {
+    let buscar = |ruta: &str| {
+        let req = generic::String { val: ruta.to_string() };
+        rpc_exclusivo::<DeckId>(state, ex, "getDeckIdByName", req)
+    };
+    // Un filtrado no puede tener hijos: se revisan los padres y el propio nombre.
+    for corte in nombre.match_indices("::").map(|(i, _)| i).chain([nombre.len()]) {
+        let ruta = &nombre[..corte];
+        let Ok(DeckId { did }) = buscar(ruta) else {
+            continue;
+        };
+        let mazo: Deck = rpc_exclusivo(state, ex, "getDeck", DeckId { did })?;
+        if matches!(mazo.kind, Some(deck::Kind::Filtered(_))) {
+            let req = RenameDeckRequest {
+                deck_id: did,
+                new_name: format!("{ruta} (filtrado)"),
+            };
+            rpc_exclusivo::<OpChanges>(state, ex, "renameDeck", req)?;
+        }
+    }
+    if let Ok(DeckId { did }) = buscar(nombre) {
+        return Ok(did);
+    }
+    let mut nuevo: Deck = rpc_exclusivo(state, ex, "newDeck", generic::Empty {})?;
+    nuevo.name = nombre.to_string();
+    Ok(rpc_exclusivo::<OpChangesWithId>(state, ex, "addDeck", nuevo)?.id)
+}
+
+/// Cambia el mazo en la propia carta (se guarda con `updateCards`). No se usa `setDeck` porque
+/// borra el `memory_state`. En un mazo filtrado solo cambia el mazo de origen.
+fn mover(card: &mut Card, did: i64) {
+    if card.original_deck_id != 0 {
+        card.original_deck_id = did;
+    } else {
+        card.deck_id = did;
     }
 }
 
@@ -804,13 +1265,28 @@ mod tests {
             mtime_secs: 1,
             max_rev: 1,
             rev_sync: 0,
+            mazo: None,
         };
         apply_state(&mut local, &inc, 100, 100);
         assert_eq!(local.due, 77);
         assert_eq!(local.queue, 2);
         assert_eq!(local.original_due, 500);
         assert_eq!(local.interval, 30);
-        assert_eq!(local.memory_state.unwrap().stability, 12.0);
+        assert_eq!(local.memory_state.as_ref().unwrap().stability, 12.0);
         assert_eq!(local.decay, Some(0.15));
+
+        // Un estado sin memoria FSRS no borra la que ya había.
+        let sin_memoria = CartaJson {
+            memory_state: None,
+            desired_retention: None,
+            decay: None,
+            last_review_time_secs: None,
+            ..inc
+        };
+        apply_state(&mut local, &sin_memoria, 100, 100);
+        assert_eq!(local.memory_state.as_ref().unwrap().stability, 12.0);
+        assert_eq!(local.desired_retention, Some(0.9));
+        assert_eq!(local.decay, Some(0.15));
+        assert_eq!(local.last_review_time_secs, Some(1_700_000_000));
     }
 }

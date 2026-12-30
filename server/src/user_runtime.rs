@@ -8,6 +8,7 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::time::Instant;
 
 use anki::backend::Backend;
 use anki::collection::Collection;
@@ -42,6 +43,8 @@ use tokio::sync::RwLock;
 use tokio::sync::RwLockReadGuard;
 use tracing::info;
 use tracing::warn;
+
+const RECONCILE_BATCH_BYTES: usize = 32 * 1024 * 1024;
 
 /// Holds the server-side media sync database (`media.db`) and shared `media/` folder.
 pub struct MediaSyncStore {
@@ -206,6 +209,7 @@ impl MediaSyncStore {
             return;
         };
         let mut pending = Vec::new();
+        let mut pending_bytes = 0;
         for entry in entries.flatten() {
             let Ok(ft) = entry.file_type() else {
                 continue;
@@ -232,6 +236,7 @@ impl MediaSyncStore {
                 _ => true,
             };
             if needs_update {
+                pending_bytes += data.len();
                 pending.push(UploadedChange {
                     nfc_filename: name,
                     kind: UploadedChangeKind::AddOrReplace {
@@ -239,13 +244,22 @@ impl MediaSyncStore {
                         sha1,
                     },
                 });
+                // Se registra por tandas para no juntar toda la media en memoria.
+                if pending_bytes >= RECONCILE_BATCH_BYTES {
+                    self.register_reconciled(std::mem::take(&mut pending));
+                    pending_bytes = 0;
+                }
             }
         }
-        if pending.is_empty() {
+        self.register_reconciled(pending);
+    }
+
+    fn register_reconciled(&mut self, changes: Vec<UploadedChange>) {
+        if changes.is_empty() {
             return;
         }
         if let Err(err) = self.db.with_transaction(|db, meta| {
-            for change in pending {
+            for change in changes {
                 let _ = db.register_uploaded_change(meta, change)?;
             }
             Ok(())
@@ -283,6 +297,38 @@ pub struct UserRuntime {
     pub media_sync: Mutex<MediaSyncStore>,
     pub settings_lock: Mutex<()>,
     pub plugins_lock: Mutex<()>,
+    /// El puente admite un solo import a la vez.
+    pub import_lock: Arc<tokio::sync::Mutex<()>>,
+    /// Momento del último respaldo pedido por el puente.
+    pub respaldo_puente: Mutex<Option<Instant>>,
+}
+
+/// Colección en modo web retenida en exclusiva: mientras exista no entra ningún repaso.
+pub struct Exclusiva<'a> {
+    rt: &'a UserRuntime,
+    mode: &'a mut CollectionMode,
+}
+
+impl Exclusiva<'_> {
+    /// RPC directo. `call_rslib_method` pediría otra vez el candado y se bloquearía.
+    pub fn run_service_method(
+        &self,
+        service: u32,
+        method: u32,
+        input: &[u8],
+    ) -> std::result::Result<Vec<u8>, Vec<u8>> {
+        self.rt.backend.run_service_method(service, method, input)
+    }
+
+    /// Cierra la colección para que `op` use SQL directo y la vuelve a abrir.
+    pub fn cerrada<T>(&mut self, op: impl FnOnce() -> Result<T>) -> Result<T> {
+        self.rt.close_web_collection_inner();
+        self.mode.web_open = false;
+        let res = op();
+        self.rt.open_web_collection_inner()?;
+        self.mode.web_open = true;
+        res
+    }
 }
 
 impl UserRuntime {
@@ -296,6 +342,17 @@ impl UserRuntime {
         fs::create_dir_all(&backups_dir)?;
         fs::create_dir_all(&tmp_dir)?;
         fs::create_dir_all(&plugins_dir)?;
+
+        // Paquetes del puente que dejó a medias un proceso anterior.
+        if let Ok(entries) = fs::read_dir(&tmp_dir) {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                if name.starts_with("puente_") && name.ends_with(".apkg") {
+                    let _ = fs::remove_file(entry.path());
+                }
+            }
+        }
 
         let col_path = folder.join("collection.anki2");
         let media_db_client = folder.join("collection.media.db2");
@@ -327,6 +384,8 @@ impl UserRuntime {
             media_sync: Mutex::new(media_sync),
             settings_lock: Mutex::new(()),
             plugins_lock: Mutex::new(()),
+            import_lock: Arc::new(tokio::sync::Mutex::new(())),
+            respaldo_puente: Mutex::new(None),
         })
     }
 
@@ -395,6 +454,31 @@ impl UserRuntime {
             write.web_open = true;
         }
         res
+    }
+
+    /// Corre `op` con la colección retenida en exclusiva, en un hilo bloqueante. Termina aunque
+    /// el cliente se desconecte.
+    pub async fn with_exclusive<F, T>(self: &Arc<Self>, op: F) -> Result<T>
+    where
+        F: FnOnce(&mut Exclusiva<'_>) -> Result<T> + Send + 'static,
+        T: Send + 'static,
+    {
+        let rt = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut write = rt.mode.blocking_write();
+            write.sync_state = None;
+            *write.sync_col.get_mut().unwrap() = None;
+            if !write.web_open {
+                rt.open_web_collection_inner()?;
+                write.web_open = true;
+            }
+            let mut exclusiva = Exclusiva {
+                rt: &rt,
+                mode: &mut write,
+            };
+            op(&mut exclusiva)
+        })
+        .await?
     }
 
     /// Switches into Sync mode (exclusive write lock) and runs `op` on the raw `Collection`.

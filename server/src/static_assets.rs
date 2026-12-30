@@ -376,6 +376,9 @@ fn serve_builtin_web_file(
 
     if immutable {
         builder = builder.header(header::CACHE_CONTROL, "public, max-age=31536000, immutable");
+    } else if rel_path.starts_with("js/") || rel_path.starts_with("css/") {
+        // `/_anki/js` y `/_anki/css`: reviewer.js, MathJax y estilos.
+        builder = builder.header(header::CACHE_CONTROL, "public, max-age=86400");
     }
 
     if let Some(route) = sveltekit_route {
@@ -534,11 +537,14 @@ pub async fn fallback_get_handler(
         if let Some(full) = ensure_safe_path(shell_dir, &decoded_path) {
             if let Ok(bytes) = tokio::fs::read(&full).await {
                 let mime = mime_for_path(&decoded_path);
-                return Response::builder()
+                let mut builder = Response::builder()
                     .status(StatusCode::OK)
-                    .header(header::CONTENT_TYPE, mime)
-                    .body(Body::from(bytes))
-                    .unwrap();
+                    .header(header::CONTENT_TYPE, mime);
+                // Vite pone un hash en el nombre de todo lo que sale en `assets/`.
+                if decoded_path.starts_with("assets/") {
+                    builder = builder.header(header::CACHE_CONTROL, "public, max-age=31536000, immutable");
+                }
+                return builder.body(Body::from(bytes)).unwrap();
             }
         }
     }

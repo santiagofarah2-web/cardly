@@ -43,6 +43,7 @@ pub struct AppState {
     pub users: UserManager,
     pub rpc: RpcRegistry,
     pub ai_quota: Arc<ai::AiQuotaManager>,
+    pub jitter: Arc<jitter::Motor>,
 }
 
 impl AppState {
@@ -64,6 +65,7 @@ impl AppState {
             users,
             rpc,
             ai_quota,
+            jitter: Arc::default(),
         })
     }
 

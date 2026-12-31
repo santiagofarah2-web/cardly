@@ -1876,7 +1876,8 @@
     font-size: 13px;
     padding-bottom: 6px;
   }
-  @media (max-width: 640px) {
+  /* Incluye iPad: herramientas en una fila deslizable y respuestas abajo. */
+  @media (max-width: 1180px) {
     .reviewer-bottom {
       display: grid;
       grid-template-columns: minmax(0, 1fr) auto;
@@ -1886,9 +1887,18 @@
       min-height: auto;
     }
     .bottom-left {
-      gap: 4px;
-      justify-self: start;
+      display: flex;
+      gap: 6px;
+      justify-self: stretch;
+      flex-wrap: nowrap;
+      overflow-x: auto;
+      scrollbar-width: none;
+      -webkit-overflow-scrolling: touch;
       order: 1;
+    }
+    .bottom-left > :global(*) {
+      flex-shrink: 0;
+      white-space: nowrap;
     }
     .bottom-right {
       justify-self: end;

@@ -4,10 +4,11 @@ const K_ACTIVO = "cardly_jitter_activo";
 const K_MODELO = "cardly_jitter_modelo";
 const K_MODO = "cardly_jitter_modo";
 
-export type Modo = "jitter" | "eunacom" | "gatillo";
+export type Modo = "jitter" | "eunacom" | "gatillo" | "internado";
 export const MODOS_POR_DEFECTO: { id: Modo; label: string }[] = [
   { id: "jitter", label: "Jitter" },
   { id: "eunacom", label: "EUNACOM" },
+  { id: "internado", label: "Internado" },
   { id: "gatillo", label: "Gatillo" },
 ];
 
@@ -43,7 +44,7 @@ export function elegirModelo(id: string) {
 
 export function modoElegido(): Modo {
   const m = localStorage.getItem(K_MODO);
-  return m === "eunacom" || m === "gatillo" ? m : "jitter";
+  return MODOS_POR_DEFECTO.find((x) => x.id === m)?.id ?? "jitter";
 }
 
 export function elegirModo(m: Modo) {
@@ -72,23 +73,40 @@ export async function modeloEfectivo(): Promise<string | null> {
   return cfg.modelos.some((m) => m.id === elegido) ? elegido! : cfg.defecto;
 }
 
-export type Resultado = { variante: Variante } | { excluida: string } | { error: string };
+export type Resultado = { variante: Variante } | { excluida: string } | { error: string; tope?: boolean };
 
-export async function pedirVariante(cardId: number, timeoutMs = 45000): Promise<Resultado> {
+// Pedidos en curso: dos cambios de turno sobre la misma carta comparten uno solo.
+const enCurso = new Map<string, Promise<Resultado>>();
+
+/** `version` es el mtime de la nota: si se editó, es otra variante. */
+export async function pedirVariante(cardId: number, version: number): Promise<Resultado> {
   const modelo = await modeloEfectivo();
   if (!modelo) return { error: "Jitter no disponible en el servidor" };
+  const modo = modoElegido();
+  const clave = `${cardId}|${version}|${modelo}|${modo}`;
+  let pedido = enCurso.get(clave);
+  if (!pedido) {
+    pedido = llamarVariante(cardId, modelo, modo).finally(() => enCurso.delete(clave));
+    enCurso.set(clave, pedido);
+  }
+  return pedido;
+}
+
+async function llamarVariante(cardId: number, modelo: string, modo: Modo, timeoutMs = 45000): Promise<Resultado> {
   const ctl = new AbortController();
   const t = setTimeout(() => ctl.abort(), timeoutMs);
   try {
     const r = await fetch("/api/jitter/variante", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ card_id: cardId, modelo, modo: modoElegido() }),
+      body: JSON.stringify({ card_id: cardId, modelo, modo }),
       signal: ctl.signal,
     });
     const j = await r.json().catch(() => ({}));
-    if (!r.ok) return { error: j.error ?? `HTTP ${r.status}` };
+    if (!r.ok) return { error: j.error ?? `HTTP ${r.status}`, tope: j.codigo === "tope" };
     if (j.excluida) return { excluida: String(j.excluida) };
+    // Un 200 puede traer {fallo}: la variante no pasó la validación y no hay nada que pintar.
+    if (j.fallo) return { error: String(j.fallo) };
     return { variante: j as Variante };
   } catch (e) {
     return { error: e instanceof Error ? e.message : String(e) };

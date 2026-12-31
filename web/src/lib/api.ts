@@ -15,6 +15,9 @@ declare global {
 
 let fetchInstalled = false;
 
+/** Opciones para los RPC del propio repaso: suben la revisión sin invalidar lo preparado. */
+export const CAMBIO_PROPIO = { signal: new AbortController().signal };
+
 /**
  * Installs a fetch wrapper in the Cardly shell so every `@generated/backend` protobuf RPC
  * automatically carries `X-Cardly-Api-Token`, sends session cookies, handles 401 expiry,
@@ -52,7 +55,7 @@ export function installFetchInterceptor(): void {
       if (isAnkiRpc && resp.ok) {
         const opLevel = parseInt(headers.get("Anki-Op-Changes") ?? "0", 10);
         if (opLevel > 0) {
-          store.bumpOpRevision();
+          store.bumpOpRevision(init?.signal === CAMBIO_PROPIO.signal);
           void refreshUndoStatus();
         }
       }
@@ -214,8 +217,18 @@ export async function refreshUndoStatus(): Promise<void> {
   }
 }
 
+/** Espera las respuestas en vuelo. false si alguna no se guardó: no hay que deshacer la anterior. */
+async function respuestaGuardada(): Promise<boolean> {
+  while (store.respuestaPendiente) {
+    if (!(await store.respuestaPendiente)) return false;
+  }
+  return true;
+}
+
 export async function performUndo(): Promise<void> {
+  store.deshaciendo++;
   try {
+    if (!(await respuestaGuardada())) return;
     const res = await undo({}, { alertOnError: false });
     if (res.operation) {
       store.toast(`Undone: ${res.operation}`);
@@ -228,14 +241,17 @@ export async function performUndo(): Promise<void> {
     } else {
       void refreshUndoStatus();
     }
-    store.bumpOpRevision();
   } catch (err) {
     store.toast(err instanceof Error ? err.message : "Nothing to undo", "warning");
+  } finally {
+    store.deshaciendo--;
   }
 }
 
 export async function performRedo(): Promise<void> {
+  store.deshaciendo++;
   try {
+    if (!(await respuestaGuardada())) return;
     const res = await redo({}, { alertOnError: false });
     if (res.operation) {
       store.toast(`Redone: ${res.operation}`);
@@ -248,9 +264,10 @@ export async function performRedo(): Promise<void> {
     } else {
       void refreshUndoStatus();
     }
-    store.bumpOpRevision();
   } catch (err) {
     store.toast(err instanceof Error ? err.message : "Nothing to redo", "warning");
+  } finally {
+    store.deshaciendo--;
   }
 }
 

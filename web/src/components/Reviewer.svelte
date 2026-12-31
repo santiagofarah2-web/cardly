@@ -178,6 +178,11 @@
 .aj-btn[disabled]{opacity:.4;cursor:default}
   html, body { margin: 0; padding: 16px 20px; min-height: 100%; box-sizing: border-box; overflow-x: hidden; word-wrap: break-word; -webkit-user-select: text; user-select: text; }
   .card { margin: 0 auto; max-width: 900px; }
+  /* Preferences > Appearance: agranda el texto, venga en px, pt o rem, y deja las imágenes igual.
+     Image Occlusion queda fuera: calcula sus cuadros según el tamaño de la imagen. */
+  #qa { zoom: var(--card-text-zoom, 1); }
+  #qa img, #qa video { zoom: calc(1 / var(--card-text-zoom, 1)); }
+  #qa:has(#image-occlusion-container), #qa:has(#image-occlusion-container) img { zoom: 1; }
   .card img, .card video, .card svg { max-width: 100%; height: auto; }
   .card table { max-width: 100%; display: block; overflow-x: auto; }
   .card pre, .card code { max-width: 100%; overflow-x: auto; }
@@ -235,6 +240,7 @@
     const doc = iframeEl?.contentDocument;
     if (!doc) return;
     const dark = store.isDark;
+    doc.documentElement.style.setProperty("--card-text-zoom", String(store.cardTextSize / 100));
     doc.documentElement.classList.toggle("night-mode", dark);
     doc.documentElement.classList.toggle("nightMode", dark);
     doc.documentElement.dataset.bsTheme = dark ? "dark" : "light";
@@ -1419,6 +1425,7 @@
 
   $effect(() => {
     void store.isDark;
+    void store.cardTextSize;
     syncIframeTheme();
   });
 

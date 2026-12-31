@@ -129,6 +129,7 @@ class CardlyStore {
   minimalistMode = $state<boolean>(false);
   hideTopBar = $state<boolean>(false);
   hideBottomBar = $state<boolean>(false);
+  cardTextSize = $state<number>(100); // porcentaje del tamaño original de la carta
   answerKeys = $state<Record<number, string>>({ 1: "1", 2: "2", 3: "3", 4: "4" });
   spacebarRatesCard = $state<boolean>(true);
 
@@ -288,6 +289,7 @@ class CardlyStore {
     this.minimalistMode = localStorage.getItem("cardly-minimalist") === "1";
     this.hideTopBar = localStorage.getItem("cardly-hide-top") === "1";
     this.hideBottomBar = localStorage.getItem("cardly-hide-bottom") === "1";
+    this.setCardTextSize(Number(localStorage.getItem("cardly-card-text-size")) || 100);
     const savedKeys = localStorage.getItem("cardly-answer-keys");
     if (savedKeys) {
       try {
@@ -327,6 +329,13 @@ class CardlyStore {
     this.hideBottomBar = bottom;
     localStorage.setItem("cardly-hide-top", top ? "1" : "0");
     localStorage.setItem("cardly-hide-bottom", bottom ? "1" : "0");
+  }
+
+  /** Tamaño del texto de las cartas en este dispositivo, entre 70 y 200 %. */
+  setCardTextSize(pct: number) {
+    this.cardTextSize = Math.min(200, Math.max(70, Math.round(pct) || 100));
+    localStorage.setItem("cardly-card-text-size", String(this.cardTextSize));
+    document.documentElement.style.setProperty("--card-text-zoom", String(this.cardTextSize / 100));
   }
 
   setAnswerKeys(keys: Record<number, string>, spacebarRates: boolean) {

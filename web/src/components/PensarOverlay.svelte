@@ -123,7 +123,7 @@
   header, footer { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px; }
   header { padding-bottom: 12px; border-bottom: 1px solid var(--border); }
   footer { margin-top: 20px; justify-content: flex-end; }
-  p { white-space: pre-wrap; overflow-wrap: anywhere; margin: 6px 0 20px; }
+  p { white-space: pre-wrap; overflow-wrap: anywhere; margin: 6px 0 20px; zoom: var(--card-text-zoom, 1); }
   .pregunta { font-size: 1.25rem; margin: 24px 0; }
   textarea { display: block; width: 100%; box-sizing: border-box; margin-top: 8px; font: inherit; font-size: 16px; padding: 12px; resize: vertical; }
   summary { cursor: pointer; margin-bottom: 16px; }

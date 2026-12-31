@@ -28,6 +28,7 @@
   let minimalistMode = $state(store.minimalistMode);
   let hideTopBar = $state(store.hideTopBar);
   let hideBottomBar = $state(store.hideBottomBar);
+  let cardTextSize = $state(store.cardTextSize);
   let spacebarRates = $state(store.spacebarRatesCard);
   let key1 = $state(store.answerKeys[1] ?? "1");
   let key2 = $state(store.answerKeys[2] ?? "2");
@@ -71,6 +72,7 @@
     minimalistMode = store.minimalistMode;
     hideTopBar = store.hideTopBar;
     hideBottomBar = store.hideBottomBar;
+    cardTextSize = store.cardTextSize;
     spacebarRates = store.spacebarRatesCard;
     key1 = store.answerKeys[1] ?? "1";
     key2 = store.answerKeys[2] ?? "2";
@@ -137,6 +139,7 @@
       store.setTheme(theme);
       store.setMinimalist(minimalistMode);
       store.setHideBars(hideTopBar, hideBottomBar);
+      store.setCardTextSize(cardTextSize);
       store.setAnswerKeys(
         {
           1: (key1 || "1").slice(0, 1),
@@ -264,6 +267,13 @@
             <option value="dark">Dark</option>
           </select>
         </div>
+        <div class="form-row">
+          <label for="pref-text-size">Card text size:</label>
+          <input id="pref-text-size" type="range" class="text-size" min="70" max="200" step="5" bind:value={cardTextSize} />
+          <span class="unit text-size-value">{cardTextSize}%</span>
+          <button type="button" class="anki-btn" disabled={cardTextSize === 100} onclick={() => (cardTextSize = 100)}>Reset</button>
+        </div>
+        <div class="text-size-sample" aria-hidden="true"><span style:zoom={cardTextSize / 100}>Sample card text</span></div>
         <label class="check-row">
           <input type="checkbox" bind:checked={minimalistMode} />
           Minimalist mode (flatter buttons & controls)
@@ -527,6 +537,26 @@
   .unit {
     font-size: 12px;
     color: var(--fg-subtle);
+  }
+  .text-size {
+    flex: 1;
+    min-width: 120px;
+  }
+  .text-size-value {
+    min-width: 40px;
+    text-align: right;
+  }
+  /* Alto fijo para que el control no se mueva mientras se arrastra. */
+  .text-size-sample {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    height: 64px;
+    overflow: hidden;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    font: 20px Arial, sans-serif;
+    white-space: nowrap;
   }
   .check-row {
     display: flex;

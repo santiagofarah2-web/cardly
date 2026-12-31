@@ -772,7 +772,7 @@ async fn prompts_se_guardan_y_se_informan_por_hash() {
     );
     assert_eq!(
         estado["capacidades"],
-        json!(["inventario", "config", "media", "prompts", "mazo", "notas_seguras", "marcas"])
+        json!(["inventario", "config", "media", "prompts", "mazo", "notas_seguras", "marcas", "quitar"])
     );
     let leido = cardly_server::prompts::leer(&h.runtime(), "jitter").unwrap();
     assert_eq!((leido.nombre.as_str(), leido.texto.as_str()), ("v1", "texto inventado"));

@@ -7,6 +7,7 @@ use std::net::IpAddr;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::task::Context;
@@ -113,6 +114,8 @@ impl Harness {
 
     /// Nota Basic en el mazo Default. Devuelve (nota, carta).
     async fn nota(&self, anverso: &str) -> (i64, i64) {
+        // Anki identifica las notas por su GUID al importar paquetes.
+        static SIGUIENTE_GUID: AtomicU64 = AtomicU64::new(1);
         let nts: anki_proto::notetypes::NotetypeNames =
             self.rslib("getNotetypeNames", generic::Empty {}).await;
         let basic = nts.entries.iter().find(|e| e.name == "Basic").unwrap().id;
@@ -122,7 +125,7 @@ impl Harness {
                 anki_proto::notes::AddNoteRequest {
                     note: Some(anki_proto::notes::Note {
                         id: 0,
-                        guid: String::new(),
+                        guid: format!("nota{}", SIGUIENTE_GUID.fetch_add(1, Ordering::Relaxed)),
                         notetype_id: basic,
                         mtime_secs: 0,
                         usn: 0,

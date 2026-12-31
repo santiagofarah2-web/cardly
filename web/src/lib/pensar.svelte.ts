@@ -16,6 +16,7 @@ type Ventana = {
   ejercicio?: Apertura;
   fase: "cargando" | "escribir" | "juzgando" | "devolucion" | "error";
   devolucion?: Devolucion;
+  no_se?: boolean;
   error?: string;
 };
 
@@ -112,18 +113,21 @@ export class Pensar {
 
   async enviar(respuesta: string, no_se = false) {
     const v = this.abierto;
-    if (v?.fase !== "escribir" || (!no_se && !respuesta.trim())) return;
-    const espera: Ventana = { ...v, fase: "juzgando" };
+    if (v?.fase !== "escribir" && v?.fase !== "error") return;
+    // El juez puede haber recibido el intento aunque se haya perdido la devolución.
+    if (v.fase === "error") no_se = !!v.no_se;
+    if (!no_se && !respuesta.trim()) return;
+    const espera: Ventana = { ...v, fase: "juzgando", no_se, error: undefined };
     this.abierto = espera;
     try {
       const devolucion = await pedir<Devolucion>("responder", {
         ejercicio_id: v.entrada.id, respuesta: no_se ? "" : respuesta.trim(), no_se,
       });
       if (this.abierto !== espera) return;
-      this.abierto = { ...v, fase: "devolucion", devolucion };
+      this.abierto = { ...espera, fase: "devolucion", devolucion };
     } catch (e) {
       if (this.abierto === espera) this.abierto = {
-        ...v, fase: "error", error: e instanceof Error ? e.message : "No se pudo juzgar",
+        ...espera, fase: "error", error: e instanceof Error ? e.message : "No se pudo juzgar",
       };
     }
   }

@@ -41,6 +41,7 @@
   $effect(() => {
     if (v?.fase === "escribir") void tick().then(() => campo?.focus());
     if (v?.fase !== "juzgando") return;
+    segundos = 0;
     const inicio = Date.now();
     const reloj = setInterval(() => segundos = Math.floor((Date.now() - inicio) / 1000), 1000);
     return () => clearInterval(reloj);
@@ -66,7 +67,7 @@
           <strong>{d.resultado === "parcial" ? "Lo que faltó" : "Qué corregir"}</strong>
           <p>{d.correccion}</p>
         {/if}
-        <strong>Tu respuesta</strong><p>{respuesta.trim() || "No sé"}</p>
+        <strong>Tu respuesta</strong><p>{v.no_se ? "No sé" : respuesta.trim()}</p>
         <strong>Carta original</strong><p>{d.carta}</p>
         {#if d.refuerzo_id && !v.entrada.refuerzo}<p>Habrá un refuerzo en unas cartas.</p>{/if}
         <details><summary>Ver pregunta</summary><p>{v.ejercicio.pregunta}</p></details>
@@ -86,15 +87,14 @@
         </label>
         {#if v.error}<p role="alert">{v.error}</p>{/if}
         <footer>
-          <button class="anki-btn" disabled={v.fase !== "escribir"} onclick={() => {
-            respuesta = "";
-            void pensar.enviar("", true);
-          }}>No sé</button>
+          <button class="anki-btn" disabled={v.fase !== "escribir"} onclick={() => pensar.enviar("", true)}>No sé</button>
           <button class="anki-btn" onclick={() => pensar.cerrar("saltada")}>Saltar (Esc)</button>
           {#if v.fase === "juzgando"}
             <span role="status">Juzgando… {segundos} s</span>
-          {:else if !v.error}
-            <button class="anki-btn primary" disabled={!respuesta.trim()} onclick={() => pensar.enviar(respuesta)}>Enviar</button>
+          {:else}
+            <button class="anki-btn primary" disabled={!v.no_se && !respuesta.trim()} onclick={() => pensar.enviar(respuesta)}>
+              {v.fase === "error" ? (v.no_se ? "Reintentar No sé" : "Reintentar") : "Enviar"}
+            </button>
           {/if}
         </footer>
       {/if}

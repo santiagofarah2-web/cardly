@@ -96,6 +96,41 @@ test("Pensar se abre tras cinco respuestas y protege el foco y el repaso hasta E
   await expect(page.frameLocator(".card-iframe").locator("#typeans")).toBeFocused();
 });
 
+test("Pensar conserva la respuesta tras un corte y un 409 y solo permite un envío a la vez", async ({ page }) => {
+  const estado = await simular(page);
+  const pedidos: unknown[] = [];
+  let soltar!: () => void;
+  const espera = new Promise<void>(resolve => soltar = resolve);
+  await page.route("**/api/pensar/responder", async route => {
+    pedidos.push(route.request().postDataJSON());
+    if (pedidos.length === 1) return route.abort();
+    if (pedidos.length === 2) return route.fulfill({ status: 409, json: { error: "Ya se está juzgando" } });
+    await espera;
+    await route.fallback();
+  });
+  await avanzar(page, 1, 6);
+  const dialogo = page.getByRole("dialog", { name: "Pensar las malas" });
+  const campo = dialogo.locator("textarea");
+  await campo.fill("  Mi intento  ");
+  await dialogo.getByText("Enviar").click();
+  await expect(dialogo.getByRole("alert")).toBeVisible();
+  await expect(campo).toHaveValue("  Mi intento  ");
+  await dialogo.getByText("Reintentar").click();
+  await expect(dialogo.getByRole("alert")).toHaveText("Ya se está juzgando");
+  await expect(campo).toHaveValue("  Mi intento  ");
+  await page.keyboard.press("Control+Enter");
+  await expect(dialogo.getByRole("status")).toContainText("Juzgando");
+  await expect(dialogo.getByRole("alert")).toHaveCount(0);
+  await expect(dialogo.getByText("No sé")).toBeDisabled();
+  await page.keyboard.press("Control+Enter");
+  soltar();
+  await expect(dialogo).toContainText("Faltó un paso");
+  const pedido = { ejercicio_id: 10, respuesta: "Mi intento", no_se: false };
+  expect(pedidos).toEqual([pedido, pedido, pedido]);
+  expect(estado.juicios).toBe(1);
+  expect(estado.hechas).toBe(6);
+});
+
 test("un solo intento y un solo refuerzo", async ({ page }) => {
   const estado = await simular(page);
   await avanzar(page, 1, 6);

@@ -207,7 +207,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             "/api/puente/inventario",
             post(puente::inventario_handler).layer(DefaultBodyLimit::max(16 * 1024 * 1024)),
         )
-        .route("/api/puente/config", post(puente::config_handler))
+        .route(
+            "/api/puente/config",
+            post(puente::config_handler).layer(DefaultBodyLimit::max(64 * 1024 * 1024)),
+        )
         .route(
             "/api/puente/media/{nombre}",
             put(puente::media_handler).layer(DefaultBodyLimit::max(50 * 1024 * 1024)),

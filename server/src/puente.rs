@@ -305,6 +305,9 @@ pub struct CartaJson {
     /// Nombre completo del mazo en el escritorio. Si falta, la carta no cambia de mazo.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mazo: Option<String>,
+    /// Cola y bandera de la última sincronización confirmada.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base: Option<(i32, u32)>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -361,6 +364,7 @@ fn card_to_json(c: &Card, max_rev: i64) -> CartaJson {
         max_rev,
         rev_sync: 0,
         mazo: None,
+        base: None,
     }
 }
 
@@ -478,7 +482,7 @@ async fn estado(state: &AppState, rt: &Arc<UserRuntime>) -> Result<Value, Respon
         "mazos": mazos,
         "fsrs": fsrs,
         "prompts": prompts::hashes(rt),
-        "capacidades": ["inventario", "config", "media", "prompts", "mazo", "notas_seguras"],
+        "capacidades": ["inventario", "config", "media", "prompts", "mazo", "notas_seguras", "marcas"],
     }))
 }
 
@@ -825,6 +829,27 @@ fn actualizar_contenido(
             skip_checks: false,
         };
         rpc_exclusivo::<OpChanges>(state, ex, "updateNotetypeLegacy", req)?;
+        // Al reutilizar el nombre de un campo, rslib puede reescribir referencias
+        // ya actualizadas. Corregir solo el HTML, con los ordinales resultantes.
+        let mut actual = leer_tipo(state, ex, id)?;
+        let mut corregir = false;
+        if let (Some(plantillas), Some(pedidas)) = (actual["tmpls"].as_array_mut(), cambio.nuevo["tmpls"].as_array()) {
+            for (t, pedida) in plantillas.iter_mut().zip(pedidas) {
+                for clave in ["qfmt", "afmt", "bqfmt", "bafmt"] {
+                    if t[clave] != pedida[clave] {
+                        t[clave] = pedida[clave].clone();
+                        corregir = true;
+                    }
+                }
+            }
+        }
+        if corregir {
+            let req = anki_proto::notetypes::UpdateNotetypeLegacyRequest {
+                json: serde_json::to_vec(&actual)?,
+                skip_checks: false,
+            };
+            rpc_exclusivo::<OpChanges>(state, ex, "updateNotetypeLegacy", req)?;
+        }
     }
     let mut notes = Vec::new();
     for e in ediciones {
@@ -890,7 +915,7 @@ async fn aplicar_config(state: &Arc<AppState>, rt: &Arc<UserRuntime>, req: Confi
         let app = state.clone();
         let path = rt.col_path.clone();
         rt.with_exclusive(move |ex| actualizar_contenido(&app, ex, &path, req.tipos, req.ediciones))
-            .await.map_err(fallo)?;
+            .await.map_err(|e| err(StatusCode::UNPROCESSABLE_ENTITY, e.to_string()))?;
     }
     let mut claves = 0;
     for (key, value) in &req.col {
@@ -1106,7 +1131,7 @@ fn leer_cambios(col_path: &Path, desde: i64, mazos: &[String]) -> anyhow::Result
     let mut cards: Vec<(i64, i64)> = Vec::new();
     {
         let q = format!(
-            "SELECT id, COALESCE((SELECT MAX(r.id) FROM revlog r WHERE r.cid = cards.id), 0) \
+            "SELECT id, COALESCE((SELECT MAX(r.id) FROM revlog r WHERE r.cid = cards.id AND r.type NOT IN (4,5)), 0) \
              FROM cards WHERE {scope} AND (mod >= ?1 OR EXISTS \
              (SELECT 1 FROM revlog r WHERE r.cid = cards.id AND r.id > ?2))"
         );
@@ -1152,7 +1177,7 @@ fn leer_cambios(col_path: &Path, desde: i64, mazos: &[String]) -> anyhow::Result
             let guid = r.get::<_, String>(1)?;
             let campos = r.get::<_, String>(3)?;
             let etiquetas = r.get::<_, String>(4)?;
-            let mut tags: Vec<_> = etiquetas.split_whitespace().collect();
+            let mut tags: Vec<_> = etiquetas.split_whitespace().map(str::to_lowercase).collect();
             tags.sort_unstable();
             let datos = format!("{guid}\0{campos}\0{}", tags.join(" "));
             Ok(serde_json::json!({
@@ -1178,9 +1203,9 @@ pub async fn aplicar_handler(
     State(state): State<Arc<AppState>>,
     Json(req): Json<AplicarReq>,
 ) -> Response {
-    let col_path = rt.col_path.clone();
+    let usuario = rt.clone();
     let res = rt
-        .with_exclusive(move |ex| aplicar(&state, ex, &col_path, &req))
+        .with_exclusive(move |ex| aplicar(&state, ex, &usuario, &req))
         .await;
     match res {
         Ok(v) => Json(v).into_response(),
@@ -1192,7 +1217,7 @@ pub async fn aplicar_handler(
 fn aplicar(
     state: &AppState,
     ex: &mut Exclusiva<'_>,
-    col_path: &Path,
+    rt: &UserRuntime,
     req: &AplicarReq,
 ) -> anyhow::Result<Value> {
     let timing: SchedTimingTodayResponse = rpc_exclusivo(state, ex, "schedTimingToday", generic::Empty {})?;
@@ -1205,8 +1230,7 @@ fn aplicar(
         .chain(req.revlog.iter().map(|r| r.cid))
         .collect();
 
-    // Paso A: decidir con el estado del servidor ANTES de unir revlog, y unir revlog.
-    let (server_state, revlog_nuevos) = ex.cerrada(|| unir_revlog(col_path, &ids, &req.revlog))?;
+    let server_state = ex.cerrada(|| estado_previo(&rt.col_path, &ids))?;
 
     // Paso B: aplicar estado de las cartas donde gana el escritorio.
     let ausentes: Vec<i64> = ids
@@ -1223,12 +1247,19 @@ fn aplicar(
             continue;
         };
         let winner = decide(inc.rev_sync, inc.max_rev, inc.mtime_secs, *srv_rev, *srv_mod, true);
+        let mut card: Card = rpc_exclusivo(state, ex, "getCard", CardId { cid: *id })?;
+        let anterior = (card.queue, card.flags);
+        if winner == Winner::Sender {
+            apply_state(&mut card, inc, req.days_elapsed, dst_today);
+        }
+        combinar_marcas(&mut card, inc, anterior);
         if winner == Winner::Receiver {
             rechazadas.push(*id);
+            if anterior != (card.queue, card.flags) {
+                to_update.push(card);
+            }
             continue;
         }
-        let mut card: Card = rpc_exclusivo(state, ex, "getCard", CardId { cid: *id })?;
-        apply_state(&mut card, inc, req.days_elapsed, dst_today);
         if let Some(nombre) = inc.mazo.as_deref().filter(|n| !n.is_empty()) {
             let did = match destinos.get(nombre) {
                 Some(d) => *d,
@@ -1242,14 +1273,43 @@ fn aplicar(
         }
         to_update.push(card);
     }
-    let aplicadas_ids: Vec<i64> = to_update.iter().map(|c| c.id).collect();
-    if !to_update.is_empty() {
-        let payload = UpdateCardsRequest {
-            cards: to_update,
-            skip_undo_entry: true,
+    let aplicadas_ids: Vec<i64> = to_update.iter().map(|c| c.id).filter(|id| !rechazadas.contains(id)).collect();
+    // La misma conexión de rslib para el historial y updateCards. Si falla
+    // cualquiera de los dos, el siguiente intento aún ve el máximo anterior.
+    let db = |orden: Value| -> anyhow::Result<Value> {
+        let salida = rt.backend.run_db_command_bytes(&serde_json::to_vec(&orden)?)
+            .map_err(|b| anyhow!("{}", decode_backend_error(&b)))?;
+        Ok(serde_json::from_slice(&salida)?)
+    };
+    db(serde_json::json!({"kind": "begin"}))?;
+    let guardar = || -> anyhow::Result<i64> {
+        let total = || -> anyhow::Result<i64> {
+            let filas = db(serde_json::json!({
+                "kind": "query", "sql": "select total_changes()", "args": [], "first_row_only": false
+            }))?;
+            filas[0][0].as_i64().ok_or_else(|| anyhow!("Falta el contador de cambios"))
         };
-        rpc_exclusivo::<OpChanges>(state, ex, "updateCards", payload)?;
-    }
+        let antes = total()?;
+        let filas: Vec<_> = req.revlog.iter().filter(|r| server_state.contains_key(&r.cid))
+            .map(|r| [r.id, r.cid, r.ease, r.ivl, r.last_ivl, r.factor, r.time, r.kind]).collect();
+        if !filas.is_empty() {
+            db(serde_json::json!({
+                "kind": "executemany",
+                "sql": "insert or ignore into revlog (id,cid,usn,ease,ivl,lastIvl,factor,time,type) values (?,?,-1,?,?,?,?,?,?)",
+                "args": filas
+            }))?;
+        }
+        let nuevos = total()? - antes;
+        if !to_update.is_empty() {
+            let payload = UpdateCardsRequest { cards: to_update, skip_undo_entry: true };
+            rpc_exclusivo::<OpChanges>(state, ex, "updateCards", payload)?;
+        }
+        db(serde_json::json!({"kind": "commit"}))?;
+        Ok(nuevos)
+    };
+    let revlog_nuevos = guardar().inspect_err(|_| {
+        let _ = db(serde_json::json!({"kind": "rollback"}));
+    })?;
 
     // Paso C: leer el `mod` resultante para el ledger anti-eco del escritorio.
     let mut aplicadas = Vec::with_capacity(aplicadas_ids.len());
@@ -1265,17 +1325,38 @@ fn aplicar(
     }))
 }
 
-/// Estado previo (`mod`, `max(revlog.id)`) de las cartas que existen, e inserción del revlog.
-fn unir_revlog(
-    col_path: &Path,
-    ids: &BTreeSet<i64>,
-    revlog: &[RevlogJson],
-) -> anyhow::Result<(HashMap<i64, (i64, i64)>, usize)> {
-    let conn = Connection::open(col_path)?;
+// Espejo de reglas.marcas. La suspensión y la bandera se deciden aparte
+// del repaso. Un entierro temporal solo afecta al dispositivo que lo hizo.
+fn combinar_marcas(card: &mut Card, inc: &CartaJson, web: (i32, u32)) {
+    let Some((cola, bandera)) = inc.base else { return };
+    card.flags = if inc.flags == bandera { web.1 } else { inc.flags };
+    if card.original_deck_id != 0 {
+        return;
+    }
+    let suspendida = if matches!(inc.queue, -2 | -3) || (inc.queue == -1) == (cola == -1) {
+        if matches!(web.0, -2 | -3) { cola == -1 } else { web.0 == -1 }
+    } else {
+        inc.queue == -1
+    };
+    if suspendida {
+        card.queue = -1;
+    } else if matches!(web.0, -2 | -3) {
+        card.queue = web.0;
+    } else if card.queue < 0 {
+        card.queue = match card.ctype {
+            0 => 0,
+            1 | 3 => 1,
+            _ => 2,
+        };
+    }
+}
+
+fn estado_previo(col_path: &Path, ids: &BTreeSet<i64>) -> anyhow::Result<HashMap<i64, (i64, i64)>> {
+    let conn = Connection::open_with_flags(col_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     let mut server_state = HashMap::new();
     {
         let mut stmt = conn.prepare(
-            "SELECT mod, COALESCE((SELECT MAX(id) FROM revlog WHERE cid = ?1), 0) FROM cards WHERE id = ?1",
+            "SELECT mod, COALESCE((SELECT MAX(id) FROM revlog WHERE cid = ?1 AND type NOT IN (4,5)), 0) FROM cards WHERE id = ?1",
         )?;
         for id in ids {
             let mut rows = stmt.query(rusqlite::params![*id])?;
@@ -1284,21 +1365,7 @@ fn unir_revlog(
             }
         }
     }
-    let mut nuevos = 0usize;
-    let tx = conn.unchecked_transaction()?;
-    {
-        let mut ins = tx.prepare(
-            "INSERT OR IGNORE INTO revlog (id, cid, usn, ease, ivl, lastIvl, factor, time, type) \
-             SELECT ?1, ?2, -1, ?3, ?4, ?5, ?6, ?7, ?8 WHERE EXISTS (SELECT 1 FROM cards WHERE id = ?2)",
-        )?;
-        for r in revlog {
-            nuevos += ins.execute(rusqlite::params![
-                r.id, r.cid, r.ease, r.ivl, r.last_ivl, r.factor, r.time, r.kind
-            ])?;
-        }
-    }
-    tx.commit()?;
-    Ok((server_state, nuevos))
+    Ok(server_state)
 }
 
 /// Id del mazo normal `nombre`, creándolo si falta. Manda el escritorio: si acá un mazo filtrado
@@ -1408,6 +1475,7 @@ mod tests {
             max_rev: 1,
             rev_sync: 0,
             mazo: None,
+            base: None,
         };
         apply_state(&mut local, &inc, 100, 100);
         assert_eq!(local.due, 77);

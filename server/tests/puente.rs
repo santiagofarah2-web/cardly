@@ -772,7 +772,7 @@ async fn prompts_se_guardan_y_se_informan_por_hash() {
     );
     assert_eq!(
         estado["capacidades"],
-        json!(["inventario", "config", "media", "prompts", "mazo", "notas_seguras"])
+        json!(["inventario", "config", "media", "prompts", "mazo", "notas_seguras", "marcas"])
     );
     let leido = cardly_server::prompts::leer(&h.runtime(), "jitter").unwrap();
     assert_eq!((leido.nombre.as_str(), leido.texto.as_str()), ("v1", "texto inventado"));
@@ -1015,4 +1015,91 @@ async fn no_descarta_un_campo_editado_entre_inventario_y_config() {
     assert!(!s.is_success());
     let (_, despues) = h.puente(Method::POST, "/api/puente/inventario", consulta).await;
     assert_eq!(despues, antes);
+}
+
+fn fila_puente(cid: i64, id: i64, kind: i64) -> Value {
+    json!({"id": id, "cid": cid, "ease": 3, "ivl": 5, "last_ivl": 0, "factor": 0, "time": 30, "kind": kind})
+}
+
+#[tokio::test]
+async fn fallo_de_update_cards_revierte_revlog() {
+    let h = Harness::new();
+    let (_, cid) = h.nota("A").await;
+    let mut carta = carta_movida(&h.carta(cid).await, 0, "Default");
+    carta["ctype"] = json!(99); // rslib lo rechaza al convertir la carta
+    carta["max_rev"] = json!(1000);
+    let lote = json!({"days_elapsed": 0, "cartas": [carta], "revlog": [fila_puente(cid, 1000, 1)]});
+    let (s, _) = h.puente(Method::POST, "/api/puente/aplicar", lote).await;
+    assert!(!s.is_success());
+    let (s, cambios) = h.puente(Method::POST, "/api/puente/cambios", json!({"desde":0,"mazos":["Default"]})).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(cambios["revlog"], json!([]));
+    assert_eq!(cambios["cartas"][0]["reps"], 0);
+}
+
+#[tokio::test]
+async fn reprogramaciones_no_ganan_y_marcas_se_combinan_con_el_repaso() {
+    let h = Harness::new();
+    let (_, cid) = h.nota("A").await;
+    let lote = json!({"days_elapsed":0, "revlog":[fila_puente(cid, 2000, 4), fila_puente(cid, 3000, 5)]});
+    let (s, _) = h.puente(Method::POST, "/api/puente/aplicar", lote).await;
+    assert_eq!(s, StatusCode::OK);
+    let mut carta = carta_movida(&h.carta(cid).await, 0, "Default");
+    carta["max_rev"] = json!(1000);
+    let lote = json!({"days_elapsed":0, "cartas":[carta], "revlog":[fila_puente(cid, 1000, 1)]});
+    let (_, r) = h.puente(Method::POST, "/api/puente/aplicar", lote).await;
+    assert_eq!(r["rechazadas"], json!([]));
+    carta["max_rev"] = json!(0);
+    carta["interval"] = json!(0);
+    carta["base"] = json!([0, 0]);
+    carta["flags"] = json!(3);
+    carta["queue"] = json!(-1);
+    let (_, r) = h.puente(Method::POST, "/api/puente/aplicar", json!({"days_elapsed":0,"cartas":[carta]})).await;
+    assert_eq!(r["rechazadas"], json!([cid]));
+    let (_, cambios) = h.puente(Method::POST, "/api/puente/cambios", json!({"desde":0,"mazos":["Default"]})).await;
+    assert_eq!(cambios["revlog"].as_array().unwrap().len(), 3);
+    assert_eq!(cambios["cartas"][0]["max_rev"], 1000);
+    let c = h.carta(cid).await;
+    assert_eq!((c.queue, c.flags, c.interval), (-1, 3, 5));
+}
+
+#[tokio::test]
+async fn config_admite_mas_de_dos_mb_de_huellas() {
+    let h = Harness::new();
+    let (nid, _) = h.nota("A").await;
+    let n: anki_proto::notes::Note = h.rslib("getNote", anki_proto::notes::NoteId { nid }).await;
+    let consulta = json!({"tipos":[n.notetype_id]});
+    let (_, antes) = h.puente(Method::POST, "/api/puente/inventario", consulta).await;
+    let tipo = &antes["tipos"][0];
+    let mut verificadas = json!({});
+    for i in 0..32000 {
+        verificadas[i.to_string()] = json!("a".repeat(64));
+    }
+    let cuerpo = json!({"tipos":[{"anterior":tipo, "nuevo":tipo, "verificadas":verificadas}]});
+    assert!(cuerpo.to_string().len() > 2 * 1024 * 1024);
+    let (s, r) = h.puente(Method::POST, "/api/puente/config", cuerpo).await;
+    assert_eq!(s, StatusCode::OK, "{r}");
+}
+
+#[tokio::test]
+async fn renombrar_y_reutilizar_nombre_conserva_ambas_referencias() {
+    let h = Harness::new();
+    let (nid, _) = h.nota("A").await;
+    let n: anki_proto::notes::Note = h.rslib("getNote", anki_proto::notes::NoteId { nid }).await;
+    let consulta = json!({"tipos":[n.notetype_id],"notas":[nid]});
+    let (_, antes) = h.puente(Method::POST, "/api/puente/inventario", consulta.clone()).await;
+    let anterior = &antes["tipos"][0];
+    let mut nuevo = anterior.clone();
+    let mut extra = nuevo["flds"][1].clone();
+    extra["ord"] = Value::Null;
+    extra["id"] = json!(123456);
+    nuevo["flds"][1]["name"] = json!("Dorso");
+    nuevo["flds"].as_array_mut().unwrap().push(extra);
+    nuevo["tmpls"][0]["afmt"] = json!("{{Dorso}} {{Back}}");
+    let cuerpo = json!({"tipos":[{"anterior":anterior, "nuevo":nuevo}]});
+    let (s, r) = h.puente(Method::POST, "/api/puente/config", cuerpo).await;
+    assert_eq!(s, StatusCode::OK, "{r}");
+    let (_, despues) = h.puente(Method::POST, "/api/puente/inventario", consulta).await;
+    assert_eq!(despues["tipos"][0]["tmpls"][0]["afmt"], nuevo["tmpls"][0]["afmt"]);
+    assert_eq!(despues["notas"][0]["campos"], json!(["A","R",""]));
 }

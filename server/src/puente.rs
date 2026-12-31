@@ -17,6 +17,7 @@
 //! - `POST /api/puente/aplicar`: estado de cartas y revlog desde el escritorio.
 //! - `POST /api/puente/cambios`: cartas, revlog y notas cambiadas en Cardly.
 //! - `POST /api/puente/exportar-notas`: `.apkg` con las notas pedidas (solo para la copia temporal).
+//! - `POST /api/puente/quitar`: saca de Cardly cartas de mazos no elegidos (ver `QuitarReq`).
 //!
 //! Conflicto de cartas: gana el lado con el último repaso; `mtime` solo desempata (ver `decide`).
 
@@ -35,14 +36,17 @@ use std::time::UNIX_EPOCH;
 use anki_proto::cards::Card;
 use anki_proto::cards::CardId;
 use anki_proto::cards::FsrsMemoryState;
+use anki_proto::cards::RemoveCardsRequest;
 use anki_proto::cards::UpdateCardsRequest;
 use anki_proto::collection::CreateBackupRequest;
 use anki_proto::collection::OpChanges;
+use anki_proto::collection::OpChangesWithCount;
 use anki_proto::collection::OpChangesWithId;
 use anki_proto::config::SetConfigJsonRequest;
 use anki_proto::decks::deck;
 use anki_proto::decks::Deck;
 use anki_proto::decks::DeckId;
+use anki_proto::decks::DeckIds;
 use anki_proto::decks::DeckNames;
 use anki_proto::decks::GetDeckNamesRequest;
 use anki_proto::decks::RenameDeckRequest;
@@ -482,7 +486,7 @@ async fn estado(state: &AppState, rt: &Arc<UserRuntime>) -> Result<Value, Respon
         "mazos": mazos,
         "fsrs": fsrs,
         "prompts": prompts::hashes(rt),
-        "capacidades": ["inventario", "config", "media", "prompts", "mazo", "notas_seguras", "marcas"],
+        "capacidades": ["inventario", "config", "media", "prompts", "mazo", "notas_seguras", "marcas", "quitar"],
     }))
 }
 
@@ -592,12 +596,15 @@ async fn vaciar_filtrados(
     Ok(())
 }
 
-async fn importar(state: &AppState, rt: &Arc<UserRuntime>, paquete: &Path) -> Result<Value, Response> {
-    let reciente = rt
-        .respaldo_puente
+fn respaldo_reciente(rt: &UserRuntime) -> bool {
+    rt.respaldo_puente
         .lock()
         .unwrap()
-        .is_some_and(|t| t.elapsed() < RESPALDO_VIGENTE);
+        .is_some_and(|t| t.elapsed() < RESPALDO_VIGENTE)
+}
+
+async fn importar(state: &AppState, rt: &Arc<UserRuntime>, paquete: &Path) -> Result<Value, Response> {
+    let reciente = respaldo_reciente(rt);
     // Sin respaldo no se importa: `?` corta acá.
     let respaldo = if !reciente && respaldar(state, rt).await? {
         "creado"
@@ -897,6 +904,9 @@ pub struct ConfigReq {
     pub presets: Vec<Value>,
     #[serde(default)]
     pub mazos: Vec<MazoConfig>,
+    /// `{nid: [ord]}` de hermanas que viven fuera de los mazos elegidos.
+    #[serde(default)]
+    pub excluidas: HashMap<i64, Vec<i64>>,
 }
 
 pub async fn config_handler(
@@ -963,6 +973,16 @@ async fn aplicar_config(state: &Arc<AppState>, rt: &Arc<UserRuntime>, req: Confi
             .await
             .map_err(|(s, m)| err(s, m))?;
         mazos += 1;
+    }
+    // Al final: las ediciones de arriba pueden haber regenerado hermanas.
+    if !req.excluidas.is_empty() {
+        let (app, usuario, excluidas) = (state.clone(), rt.clone(), req.excluidas);
+        rt.with_exclusive(move |ex| {
+            let cids = ex.cerrada(|| sin_uso(&usuario.col_path, &excluidas))?;
+            borrar_cartas(&app, ex, &usuario, &cids)
+        })
+        .await
+        .map_err(fallo)?;
     }
     Ok(serde_json::json!({
         "claves": claves,
@@ -1102,12 +1122,17 @@ fn cambios(
     req: &CambiosReq,
 ) -> anyhow::Result<Value> {
     let timing: SchedTimingTodayResponse = rpc_exclusivo(state, ex, "schedTimingToday", generic::Empty {})?;
-    let (cards, revlog, notas, mazos_out) = ex.cerrada(|| leer_cambios(col_path, req.desde, &req.mazos))?;
-    let mut cartas = Vec::with_capacity(cards.len());
-    for (cid, max_rev) in cards {
-        let card: Card = rpc_exclusivo(state, ex, "getCard", CardId { cid })?;
-        cartas.push(card_to_json(&card, max_rev));
-    }
+    let ((cards, revlog, notas), mazos_out) = ex.cerrada(|| {
+        let conn = Connection::open_with_flags(col_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let decks = deck_ids_for(&conn, &req.mazos)?;
+        let ids: Vec<i64> = decks.iter().map(|d| d.0).collect();
+        let mazos_out: Vec<Value> = decks
+            .iter()
+            .map(|(id, n)| serde_json::json!({ "id": id, "nombre": n }))
+            .collect();
+        Ok((leer_cambios(&conn, req.desde, &card_scope(&ids))?, mazos_out))
+    })?;
+    let cartas = cartas_json(state, ex, cards)?;
     Ok(serde_json::json!({
         "server_time": server_time,
         "days_elapsed": timing.days_elapsed,
@@ -1118,14 +1143,20 @@ fn cambios(
     }))
 }
 
-/// Cartas cambiadas (id, `max_rev`), revlog, notas y mazos.
-type Cambios = (Vec<(i64, i64)>, Vec<RevlogJson>, Vec<Value>, Vec<Value>);
+fn cartas_json(state: &AppState, ex: &Exclusiva<'_>, cards: Vec<(i64, i64)>) -> anyhow::Result<Vec<CartaJson>> {
+    let mut cartas = Vec::with_capacity(cards.len());
+    for (cid, max_rev) in cards {
+        let card: Card = rpc_exclusivo(state, ex, "getCard", CardId { cid })?;
+        cartas.push(card_to_json(&card, max_rev));
+    }
+    Ok(cartas)
+}
 
-fn leer_cambios(col_path: &Path, desde: i64, mazos: &[String]) -> anyhow::Result<Cambios> {
-    let conn = Connection::open_with_flags(col_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-    let decks = deck_ids_for(&conn, mazos)?;
-    let ids: Vec<i64> = decks.iter().map(|d| d.0).collect();
-    let scope = card_scope(&ids);
+/// Cartas cambiadas (id, `max_rev`), revlog y notas.
+type Cambios = (Vec<(i64, i64)>, Vec<RevlogJson>, Vec<Value>);
+
+/// `scope` es la condición SQL sobre `cards` que limita las cartas.
+fn leer_cambios(conn: &Connection, desde: i64, scope: &str) -> anyhow::Result<Cambios> {
     let desde_ms = desde * 1000;
 
     let mut cards: Vec<(i64, i64)> = Vec::new();
@@ -1191,11 +1222,7 @@ fn leer_cambios(col_path: &Path, desde: i64, mazos: &[String]) -> anyhow::Result
             notas.push(row?);
         }
     }
-    let mazos_out: Vec<Value> = decks
-        .iter()
-        .map(|(id, n)| serde_json::json!({ "id": id, "nombre": n }))
-        .collect();
-    Ok((cards, revlog, notas, mazos_out))
+    Ok((cards, revlog, notas))
 }
 
 pub async fn aplicar_handler(
@@ -1276,11 +1303,7 @@ fn aplicar(
     let aplicadas_ids: Vec<i64> = to_update.iter().map(|c| c.id).filter(|id| !rechazadas.contains(id)).collect();
     // La misma conexión de rslib para el historial y updateCards. Si falla
     // cualquiera de los dos, el siguiente intento aún ve el máximo anterior.
-    let db = |orden: Value| -> anyhow::Result<Value> {
-        let salida = rt.backend.run_db_command_bytes(&serde_json::to_vec(&orden)?)
-            .map_err(|b| anyhow!("{}", decode_backend_error(&b)))?;
-        Ok(serde_json::from_slice(&salida)?)
-    };
+    let db = |orden: Value| db_orden(rt, orden);
     db(serde_json::json!({"kind": "begin"}))?;
     let guardar = || -> anyhow::Result<i64> {
         let total = || -> anyhow::Result<i64> {
@@ -1323,6 +1346,244 @@ fn aplicar(
         "ausentes": ausentes,
         "revlog_nuevos": revlog_nuevos,
     }))
+}
+
+/// Orden sobre la conexión de rslib (misma transacción que sus servicios).
+fn db_orden(rt: &UserRuntime, orden: Value) -> anyhow::Result<Value> {
+    let salida = rt.backend.run_db_command_bytes(&serde_json::to_vec(&orden)?)
+        .map_err(|b| anyhow!("{}", decode_backend_error(&b)))?;
+    Ok(serde_json::from_slice(&salida)?)
+}
+
+// ---------------------------------------------------------------------------
+// Quitar de Cardly lo que no está en los mazos elegidos
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "accion", rename_all = "lowercase")]
+pub enum QuitarReq {
+    /// `[cid, nid, ord, mazo de origen]` de toda la colección.
+    Lista,
+    /// Como `cambios`, limitado a esas cartas y con la versión de cada una.
+    Leer { ids: Vec<i64> },
+    /// Borra solo las cartas cuya versión sigue igual.
+    Quitar { versiones: Vec<(i64, String)> },
+    /// Borra los mazos sin cartas, salvo Default, los elegidos y sus ancestros.
+    Vacios { mazos: Vec<String> },
+}
+
+pub async fn quitar_handler(
+    PuenteAuth(rt): PuenteAuth,
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<QuitarReq>,
+) -> Response {
+    let borra = matches!(req, QuitarReq::Quitar { .. } | QuitarReq::Vacios { .. });
+    if borra && !respaldo_reciente(&rt) {
+        return err(StatusCode::CONFLICT, "Falta un respaldo reciente antes de quitar");
+    }
+    let usuario = rt.clone();
+    let res = rt
+        .with_exclusive(move |ex| quitar(&state, ex, &usuario, req))
+        .await;
+    match res {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => fallo(e),
+    }
+}
+
+/// Bajo un solo candado: nada cambia entre comparar la versión y borrar.
+fn quitar(
+    state: &AppState,
+    ex: &mut Exclusiva<'_>,
+    rt: &UserRuntime,
+    req: QuitarReq,
+) -> anyhow::Result<Value> {
+    let abrir = || Connection::open_with_flags(&rt.col_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY);
+    match req {
+        QuitarReq::Lista => {
+            let cartas = ex.cerrada(|| {
+                let conn = abrir()?;
+                let mazos = nombres_mazos(&conn)?;
+                let mut stmt = conn.prepare(
+                    "SELECT id, nid, ord, CASE WHEN odid != 0 THEN odid ELSE did END FROM cards",
+                )?;
+                let filas = stmt.query_map([], |r| {
+                    Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?, r.get::<_, i64>(3)?))
+                })?;
+                let mut cartas = Vec::new();
+                for fila in filas {
+                    let (cid, nid, ord, did) = fila?;
+                    let mazo = mazos.get(&did).map_or("", String::as_str);
+                    cartas.push(serde_json::json!([cid, nid, ord, mazo]));
+                }
+                Ok(cartas)
+            })?;
+            Ok(serde_json::json!({ "cartas": cartas }))
+        }
+        QuitarReq::Leer { ids } => {
+            let timing: SchedTimingTodayResponse =
+                rpc_exclusivo(state, ex, "schedTimingToday", generic::Empty {})?;
+            let ((cards, revlog, notas), versiones) = ex.cerrada(|| {
+                let conn = abrir()?;
+                let scope = format!("cards.id IN ({})", in_list(&ids));
+                Ok((leer_cambios(&conn, 0, &scope)?, versiones(&conn, &ids)?))
+            })?;
+            let cartas = cartas_json(state, ex, cards)?;
+            Ok(serde_json::json!({
+                "server_time": now_secs(),
+                "days_elapsed": timing.days_elapsed,
+                "cartas": cartas,
+                "revlog": revlog,
+                "notas": notas,
+                "versiones": versiones,
+            }))
+        }
+        QuitarReq::Quitar { versiones: pedidas } => {
+            let pedidas: HashMap<i64, String> = pedidas.into_iter().collect();
+            let ids: Vec<i64> = pedidas.keys().copied().collect();
+            let actuales = ex.cerrada(|| Ok(versiones(&abrir()?, &ids)?))?;
+            // Lo que cambió o ya no está se deja: repetir la llamada no hace nada.
+            let quitadas: Vec<i64> = actuales
+                .into_iter()
+                .filter(|v| pedidas.get(&v.0) == Some(&v.4))
+                .map(|v| v.0)
+                .collect();
+            let notas = borrar_cartas(state, ex, rt, &quitadas)?;
+            Ok(serde_json::json!({ "quitadas": quitadas, "notas": notas }))
+        }
+        QuitarReq::Vacios { mazos } => {
+            let dids = ex.cerrada(|| mazos_vacios(&abrir()?, &mazos))?;
+            let vacios = dids.len();
+            if !dids.is_empty() {
+                rpc_exclusivo::<OpChangesWithCount>(state, ex, "removeDecks", DeckIds { dids })?;
+            }
+            Ok(serde_json::json!({ "vacios": vacios }))
+        }
+    }
+}
+
+/// Borra cartas y su revlog en una transacción; rslib borra las notas que queden sin cartas.
+/// Devuelve cuántas notas se fueron.
+fn borrar_cartas(
+    state: &AppState,
+    ex: &Exclusiva<'_>,
+    rt: &UserRuntime,
+    cids: &[i64],
+) -> anyhow::Result<i64> {
+    if cids.is_empty() {
+        return Ok(0);
+    }
+    let notas = || -> anyhow::Result<i64> {
+        let filas = db_orden(rt, serde_json::json!({
+            "kind": "query", "sql": "select count() from notes", "args": [], "first_row_only": false
+        }))?;
+        filas[0][0].as_i64().ok_or_else(|| anyhow!("Falta el número de notas"))
+    };
+    db_orden(rt, serde_json::json!({"kind": "begin"}))?;
+    let borrar = || -> anyhow::Result<i64> {
+        let antes = notas()?;
+        let req = RemoveCardsRequest { card_ids: cids.to_vec() };
+        rpc_exclusivo::<OpChangesWithCount>(state, ex, "removeCards", req)?;
+        // Va después de removeCards: escribir por acá también descarta el «deshacer»,
+        // que si no devolvería las cartas sin su historial.
+        let filas: Vec<[i64; 1]> = cids.iter().map(|c| [*c]).collect();
+        db_orden(rt, serde_json::json!({
+            "kind": "executemany", "sql": "delete from revlog where cid = ?", "args": filas
+        }))?;
+        let quitadas = antes - notas()?;
+        db_orden(rt, serde_json::json!({"kind": "commit"}))?;
+        Ok(quitadas)
+    };
+    borrar().inspect_err(|_| {
+        let _ = db_orden(rt, serde_json::json!({"kind": "rollback"}));
+    })
+}
+
+/// `[cid, nid, ord, mid, versión]`. La versión resume la carta, su nota y su revlog.
+type Version = (i64, i64, i64, i64, String);
+
+fn versiones(conn: &Connection, ids: &[i64]) -> rusqlite::Result<Vec<Version>> {
+    let mut carta = conn.prepare(
+        "SELECT c.id, c.nid, c.ord, n.mid, c.*, n.* FROM cards c JOIN notes n ON n.id = c.nid WHERE c.id = ?1",
+    )?;
+    let mut revlog = conn.prepare("SELECT * FROM revlog WHERE cid = ?1 ORDER BY id")?;
+    let mut salida: Vec<Version> = Vec::new();
+    for id in ids {
+        let mut filas = carta.query([*id])?;
+        let Some(fila) = filas.next()? else {
+            continue;
+        };
+        let mut sha = Sha256::new();
+        sumar_fila(&mut sha, fila)?;
+        let mut repasos = revlog.query([*id])?;
+        while let Some(repaso) = repasos.next()? {
+            sumar_fila(&mut sha, repaso)?;
+        }
+        salida.push((fila.get(0)?, fila.get(1)?, fila.get(2)?, fila.get(3)?, hex::encode(sha.finalize())));
+    }
+    Ok(salida)
+}
+
+fn sumar_fila(sha: &mut Sha256, fila: &rusqlite::Row<'_>) -> rusqlite::Result<()> {
+    for i in 0..fila.as_ref().column_count() {
+        sha.update(format!("{:?};", fila.get_ref(i)?).as_bytes());
+    }
+    Ok(())
+}
+
+/// Cartas de esas `(nid, ord)` que nunca se usaron en Cardly. Las usadas no se tocan. Tampoco se
+/// deja una nota sin cartas: se perdería lo que Cardly haya cambiado en ella (una etiqueta, p. ej.).
+fn sin_uso(col_path: &Path, excluidas: &HashMap<i64, Vec<i64>>) -> anyhow::Result<Vec<i64>> {
+    let conn = Connection::open_with_flags(col_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let mut stmt = conn.prepare(
+        "SELECT id FROM cards WHERE nid = ?1 AND ord = ?2 AND type = 0 AND queue = 0 AND reps = 0 \
+         AND flags = 0 AND NOT EXISTS (SELECT 1 FROM revlog WHERE cid = cards.id)",
+    )?;
+    let mut cids = Vec::new();
+    for (nid, ordenes) in excluidas {
+        let total: i64 = conn.query_row("SELECT count() FROM cards WHERE nid = ?1", [*nid], |r| r.get(0))?;
+        let mut sobran = Vec::new();
+        for ord in ordenes {
+            for cid in stmt.query_map([*nid, *ord], |r| r.get::<_, i64>(0))? {
+                sobran.push(cid?);
+            }
+        }
+        if (sobran.len() as i64) < total {
+            cids.append(&mut sobran);
+        }
+    }
+    Ok(cids)
+}
+
+/// Id y nombre completo (con `::`) de todos los mazos.
+fn nombres_mazos(conn: &Connection) -> rusqlite::Result<HashMap<i64, String>> {
+    let mut stmt = conn.prepare("SELECT id, name FROM decks")?;
+    let filas = stmt.query_map([], |r| {
+        Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?.replace(DECK_SEP, "::")))
+    })?;
+    filas.collect()
+}
+
+/// Mazos que se pueden borrar. Un mazo se conserva si él o un descendiente tiene cartas,
+/// está elegido o es Default; así `removeDecks` (que arrastra los submazos) no toca cartas.
+fn mazos_vacios(conn: &Connection, elegidos: &[String]) -> anyhow::Result<Vec<i64>> {
+    let mazos = nombres_mazos(conn)?;
+    let mut stmt = conn.prepare("SELECT did FROM cards UNION SELECT odid FROM cards WHERE odid != 0")?;
+    let mut conservar: Vec<&str> = elegidos.iter().map(String::as_str).collect();
+    let usados = stmt.query_map([], |r| r.get::<_, i64>(0))?;
+    for did in usados.chain([Ok(1)]) {
+        if let Some(nombre) = mazos.get(&did?) {
+            conservar.push(nombre);
+        }
+    }
+    Ok(mazos
+        .iter()
+        .filter(|(id, nombre)| {
+            let prefijo = format!("{nombre}::");
+            **id != 1 && !conservar.iter().any(|c| *c == nombre.as_str() || c.starts_with(&prefijo))
+        })
+        .map(|(id, _)| *id)
+        .collect())
 }
 
 // Espejo de reglas.marcas. La suspensión y la bandera se deciden aparte

@@ -222,6 +222,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         )
         .route("/api/puente/cambios", post(puente::cambios_handler))
         .route("/api/puente/exportar-notas", post(puente::exportar_notas_handler))
+        .route(
+            "/api/puente/quitar",
+            post(puente::quitar_handler).layer(DefaultBodyLimit::max(16 * 1024 * 1024)),
+        )
         // Upstream Anki protobuf-over-HTTP RPC bridge + injected web bridge script/theme
         .route(
             "/_anki/cardly-bridge.js",

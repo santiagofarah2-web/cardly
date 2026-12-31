@@ -1103,3 +1103,188 @@ async fn renombrar_y_reutilizar_nombre_conserva_ambas_referencias() {
     assert_eq!(despues["tipos"][0]["tmpls"][0]["afmt"], nuevo["tmpls"][0]["afmt"]);
     assert_eq!(despues["notas"][0]["campos"], json!(["A","R",""]));
 }
+
+/// Nota con dos cartas en Default. Devuelve (nota, [carta ord 0, carta ord 1]).
+async fn nota_doble(h: &Harness, anverso: &str) -> (i64, [i64; 2]) {
+    let nts: anki_proto::notetypes::NotetypeNames =
+        h.rslib("getNotetypeNames", generic::Empty {}).await;
+    let tipo = nts.entries.iter().find(|e| e.name == "Basic (and reversed card)").unwrap().id;
+    let alta: anki_proto::notes::AddNoteResponse = h
+        .rslib(
+            "addNote",
+            anki_proto::notes::AddNoteRequest {
+                note: Some(anki_proto::notes::Note {
+                    id: 0,
+                    guid: format!("doble-{anverso}"),
+                    notetype_id: tipo,
+                    mtime_secs: 0,
+                    usn: 0,
+                    tags: vec![],
+                    fields: vec![anverso.into(), "R".into()],
+                }),
+                deck_id: 1,
+            },
+        )
+        .await;
+    let mut cartas = [0; 2];
+    for cid in h.buscar(&format!("nid:{}", alta.note_id)).await {
+        cartas[h.carta(cid).await.template_idx as usize] = cid;
+    }
+    (alta.note_id, cartas)
+}
+
+async fn quitar(h: &Harness, cuerpo: Value) -> Value {
+    let (s, r) = h.puente(Method::POST, "/api/puente/quitar", cuerpo).await;
+    assert_eq!(s, StatusCode::OK, "{r}");
+    r
+}
+
+async fn respaldo(h: &Harness) {
+    let (s, r) = h.puente(Method::POST, "/api/puente/respaldo", json!({})).await;
+    assert_eq!(s, StatusCode::OK, "{r}");
+}
+
+/// `[cid, versión]` de cada carta, como lo manda el addon.
+async fn leer_versiones(h: &Harness, ids: &[i64]) -> Vec<Value> {
+    let r = quitar(h, json!({"accion": "leer", "ids": ids})).await;
+    r["versiones"].as_array().unwrap().iter().map(|v| json!([v[0], v[4]])).collect()
+}
+
+fn contar_revlog(h: &Harness, cid: i64) -> i64 {
+    let orden = json!({
+        "kind": "query", "sql": "select count() from revlog where cid = ?", "args": [cid], "first_row_only": false
+    });
+    let salida = h.runtime().backend.run_db_command_bytes(&serde_json::to_vec(&orden).unwrap()).unwrap();
+    serde_json::from_slice::<Value>(&salida).unwrap()[0][0].as_i64().unwrap()
+}
+
+#[tokio::test]
+async fn quitar_lista_lee_y_borra_solo_la_version_confirmada() {
+    let h = Harness::new();
+    let (nid, cid) = h.nota("A").await;
+    let (_, otra) = h.nota("B").await;
+    assert!(h.estado().await["capacidades"].as_array().unwrap().contains(&json!("quitar")));
+    let lista = quitar(&h, json!({"accion": "lista"})).await;
+    let cartas = lista["cartas"].as_array().unwrap();
+    assert_eq!(cartas.len(), 2);
+    assert!(cartas.contains(&json!([cid, nid, 0, "Default"])));
+    let lote = json!({"days_elapsed": 0, "revlog": [fila_puente(cid, 1000, 1)]});
+    assert_eq!(h.puente(Method::POST, "/api/puente/aplicar", lote).await.0, StatusCode::OK);
+
+    let leido = quitar(&h, json!({"accion": "leer", "ids": [cid]})).await;
+    assert!(leido["days_elapsed"].is_number());
+    assert_eq!(leido["cartas"].as_array().unwrap().len(), 1);
+    assert_eq!(leido["revlog"].as_array().unwrap().len(), 1);
+    assert_eq!(leido["notas"][0]["note_id"], nid);
+    assert!(leido["notas"][0]["contenido"].is_string());
+    let n: anki_proto::notes::Note = h.rslib("getNote", anki_proto::notes::NoteId { nid }).await;
+    assert_eq!(leido["versiones"][0].as_array().unwrap()[..4], [json!(cid), json!(nid), json!(0), json!(n.notetype_id)]);
+    let viejas = leer_versiones(&h, &[cid]).await;
+
+    // Sin respaldo no se borra nada.
+    let pedido = json!({"accion": "quitar", "versiones": viejas});
+    let (s, _) = h.puente(Method::POST, "/api/puente/quitar", pedido.clone()).await;
+    assert_eq!(s, StatusCode::CONFLICT);
+    let (s, _) = h.puente(Method::POST, "/api/puente/quitar", json!({"accion": "vacios", "mazos": []})).await;
+    assert_eq!(s, StatusCode::CONFLICT);
+    respaldo(&h).await;
+
+    // Un repaso posterior a la lectura cambia la versión.
+    let lote = json!({"days_elapsed": 0, "revlog": [fila_puente(cid, 2000, 1)]});
+    assert_eq!(h.puente(Method::POST, "/api/puente/aplicar", lote).await.0, StatusCode::OK);
+    let r = quitar(&h, pedido).await;
+    assert_eq!(r, json!({"quitadas": [], "notas": 0}));
+    assert_eq!(contar_revlog(&h, cid), 2);
+
+    let pedido = json!({"accion": "quitar", "versiones": leer_versiones(&h, &[cid]).await});
+    let r = quitar(&h, pedido.clone()).await;
+    assert_eq!(r, json!({"quitadas": [cid], "notas": 1}));
+    assert_eq!(h.buscar("").await, vec![otra]);
+    assert_eq!(contar_revlog(&h, cid), 0);
+    // Repetir no hace nada.
+    assert_eq!(quitar(&h, pedido).await, json!({"quitadas": [], "notas": 0}));
+
+    // Un lote grande entra en el límite del cuerpo.
+    let muchas: Vec<Value> = (0..10_000).map(|i| json!([1_700_000_000_000i64 + i, "a".repeat(64)])).collect();
+    let r = quitar(&h, json!({"accion": "quitar", "versiones": muchas})).await;
+    assert_eq!(r["quitadas"], json!([]));
+}
+
+#[tokio::test]
+async fn quitar_borra_la_nota_solo_cuando_queda_sin_cartas() {
+    let h = Harness::new();
+    let (_, [c0, c1]) = nota_doble(&h, "A").await;
+    respaldo(&h).await;
+    let versiones = leer_versiones(&h, &[c0]).await;
+    let r = quitar(&h, json!({"accion": "quitar", "versiones": versiones})).await;
+    assert_eq!(r, json!({"quitadas": [c0], "notas": 0}));
+    assert_eq!(h.buscar("").await, vec![c1]);
+    let versiones = leer_versiones(&h, &[c1]).await;
+    let r = quitar(&h, json!({"accion": "quitar", "versiones": versiones})).await;
+    assert_eq!(r, json!({"quitadas": [c1], "notas": 1}));
+}
+
+#[tokio::test]
+async fn excluidas_borra_solo_hermanas_sin_uso_aunque_se_edite_la_nota() {
+    let h = Harness::new();
+    let (nid, [c0, c1]) = nota_doble(&h, "A").await;
+    let (usada, [u0, u1]) = nota_doble(&h, "B").await;
+    let lote = json!({"days_elapsed": 0, "revlog": [fila_puente(u1, 1000, 1)]});
+    assert_eq!(h.puente(Method::POST, "/api/puente/aplicar", lote).await.0, StatusCode::OK);
+    let mut excluidas = json!({});
+    excluidas[nid.to_string()] = json!([1]);
+    excluidas[usada.to_string()] = json!([1]);
+    let (s, r) = h.puente(Method::POST, "/api/puente/config", json!({"excluidas": excluidas})).await;
+    assert_eq!(s, StatusCode::OK, "{r}");
+    let quedan = h.buscar("").await;
+    assert_eq!(quedan.len(), 3);
+    assert!([c0, u0, u1].iter().all(|c| quedan.contains(c)) && !quedan.contains(&c1));
+
+    // Nunca deja una nota sin cartas.
+    let mut todas = json!({});
+    todas[nid.to_string()] = json!([0, 1]);
+    let (s, r) = h.puente(Method::POST, "/api/puente/config", json!({"excluidas": todas})).await;
+    assert_eq!(s, StatusCode::OK, "{r}");
+    assert_eq!(h.buscar(&format!("nid:{nid}")).await, vec![c0]);
+
+    // Editar la nota regenera la hermana; la misma llamada la vuelve a sacar.
+    let (_, antes) = h.puente(Method::POST, "/api/puente/inventario", json!({"notas": [nid]})).await;
+    let mut edicion = antes["notas"][0].clone();
+    edicion["nuevos"] = json!(["A2", "R"]);
+    edicion["etiquetas"] = json!([]);
+    let cuerpo = json!({"ediciones": [edicion], "excluidas": excluidas});
+    let (s, r) = h.puente(Method::POST, "/api/puente/config", cuerpo).await;
+    assert_eq!(s, StatusCode::OK, "{r}");
+    assert_eq!(h.buscar(&format!("nid:{nid}")).await, vec![c0]);
+}
+
+#[tokio::test]
+async fn vacios_conserva_default_elegidos_ancestros_y_mazos_con_cartas() {
+    let h = Harness::new();
+    let (_, cid) = h.nota("A").await;
+    let mazos: Vec<Value> = ["Padre::Elegido", "Padre::Otro", "Con::Cartas", "Vacio::Hijo"]
+        .iter()
+        .map(|n| json!({"nombre": n}))
+        .collect();
+    let (s, r) = h.puente(Method::POST, "/api/puente/config", json!({"mazos": mazos})).await;
+    assert_eq!(s, StatusCode::OK, "{r}");
+    let hoy = h.estado().await["days_elapsed"].as_i64().unwrap();
+    let carta = carta_movida(&h.carta(cid).await, hoy, "Con::Cartas");
+    let lote = json!({"days_elapsed": hoy, "cartas": [carta]});
+    assert_eq!(h.puente(Method::POST, "/api/puente/aplicar", lote).await.0, StatusCode::OK);
+    respaldo(&h).await;
+
+    let pedido = json!({"accion": "vacios", "mazos": ["Padre::Elegido"]});
+    assert_eq!(quitar(&h, pedido.clone()).await, json!({"vacios": 3}));
+    let estado = h.estado().await;
+    let mut nombres: Vec<&str> = estado["mazos"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["nombre"].as_str().unwrap())
+        .collect();
+    nombres.sort_unstable();
+    assert_eq!(nombres, ["Con", "Con::Cartas", "Default", "Padre", "Padre::Elegido"]);
+    assert_eq!(h.buscar("").await, vec![cid]);
+    assert_eq!(quitar(&h, pedido).await, json!({"vacios": 0}));
+}

@@ -94,6 +94,7 @@
   }
 
   function handleGlobalKeydown(ev: KeyboardEvent) {
+    if (store.pensarOpen) return;
     if (store.authStatus !== "authenticated") return;
 
     // Escape closes topmost modal (except when DialogOverlay handles it)

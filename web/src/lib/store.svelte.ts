@@ -134,6 +134,12 @@ class CardlyStore {
 
   // Reactivity & Undo
   opRevision = $state<number>(0);
+  // Parte de `opRevision` causada por el propio repaso (respuesta, bandera o marca).
+  ownRevision = $state<number>(0);
+  // Respuesta que el repaso aún no confirma con el servidor; true = quedó guardada.
+  respuestaPendiente: Promise<boolean> | null = null;
+  // Deshacer o rehacer en curso.
+  deshaciendo = 0;
   undoLabel = $state<string>("");
   redoLabel = $state<string>("");
 
@@ -236,8 +242,11 @@ class CardlyStore {
     return this.systemDark;
   }
 
+  pensarOpen = $state(false);
+
   get hasOpenModal(): boolean {
     return (
+      this.pensarOpen ||
       this.addCardsOpen ||
       this.aiGeneratorOpen ||
       this.iaAjustesOpen ||
@@ -361,8 +370,14 @@ class CardlyStore {
     }
   }
 
-  bumpOpRevision() {
+  /** Cambios que sí invalidan lo que el repaso tiene preparado: editar, deshacer o algo externo. */
+  get externalRevision(): number {
+    return this.opRevision - this.ownRevision;
+  }
+
+  bumpOpRevision(propia = false) {
     this.opRevision += 1;
+    if (propia) this.ownRevision += 1;
   }
 
   toast(text: string, kind: "info" | "warning" | "error" = "info", durationMs = 2600) {

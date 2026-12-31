@@ -11,6 +11,7 @@
   } from "@generated/backend";
   import type { DeckTreeNode } from "@generated/anki/decks_pb";
   import { UnburyDeckRequest_Mode } from "@generated/anki/scheduler_pb";
+  import { adelantar, EN_COLA } from "../lib/preparadas";
   import { store } from "../lib/store.svelte";
   import UpstreamFrame from "./UpstreamFrame.svelte";
 
@@ -45,7 +46,7 @@
       const nowSecs = BigInt(Math.floor(Date.now() / 1000));
       const [deck, queued, tree, congrats] = await Promise.all([
         getDeck({ did }, { alertOnError: false }),
-        getQueuedCards({ fetchLimit: 0, intradayLearningOnly: false }, { alertOnError: false }),
+        getQueuedCards({ fetchLimit: EN_COLA, intradayLearningOnly: false }, { alertOnError: false }),
         deckTree({ now: nowSecs }, { alertOnError: false }),
         congratsInfo({}, { alertOnError: false }),
       ]);
@@ -69,6 +70,8 @@
       haveUserBuried = congrats.haveUserBuried;
       haveBuried = haveSchedBuried || haveUserBuried;
       isFinished = newCount === 0 && learnCount === 0 && reviewCount === 0;
+      // Las primeras cartas se preparan ya, para que Study Now no espere.
+      adelantar(queued.cards);
 
       if (deck.kind.case === "normal") {
         const rawDesc = deck.kind.value.description ?? "";

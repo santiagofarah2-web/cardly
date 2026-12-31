@@ -5,23 +5,17 @@
     buryOrSuspendCards,
     compareAnswer,
     describeNextStates,
-    extractAvTags,
-    extractClozeForTyping,
-    getDeck,
-    getDeckConfig,
-    getNote,
-    getNotetypeLegacy,
+    getCurrentDeck,
     getPreferences,
     getQueuedCards,
     removeNoteTags,
     removeNotes,
-    renderExistingCard,
     scheduleCardsAsNew,
     setDueDate,
     setFlag as setCardFlagRpc,
     stateIsLeech,
   } from "@generated/backend";
-  import type { AVTag, RenderCardResponse } from "@generated/anki/card_rendering_pb";
+  import type { AVTag } from "@generated/anki/card_rendering_pb";
   import type { Card } from "@generated/anki/cards_pb";
   import type { DeckConfig_Config } from "@generated/anki/deck_config_pb";
   import type { Note } from "@generated/anki/notes_pb";
@@ -30,11 +24,18 @@
     CardAnswer_Rating,
     QueuedCards_Queue,
   } from "@generated/anki/scheduler_pb";
-  import type { QueuedCards_QueuedCard, SchedulingStates } from "@generated/anki/scheduler_pb";
-  import { performUndo } from "../lib/api";
+  import type { QueuedCards, QueuedCards_QueuedCard } from "@generated/anki/scheduler_pb";
+  import { untrack } from "svelte";
+  import { CAMBIO_PROPIO, performUndo } from "../lib/api";
   import { PluginSlot, pluginManager } from "../lib/plugins";
-  import { nodesToHtml } from "../lib/renderCard";
+  import {
+    adelantar, cambio, EN_COLA, olvidar, olvidarNota, prepararCara, TYPE_ANS_RE, type Cara,
+  } from "../lib/preparadas";
   import { store } from "../lib/store.svelte";
+  import BarraManana from "./BarraManana.svelte";
+  import { cargar, type Mazos } from "../lib/manana";
+  import PensarOverlay from "./PensarOverlay.svelte";
+  import { Pensar } from "../lib/pensar.svelte";
   import Icon from "./Icon.svelte";
   import Comentarios from "./Comentarios.svelte";
   import {
@@ -59,8 +60,9 @@
   let topQueued = $state<QueuedCards_QueuedCard | null>(null);
   let card = $state<Card | null>(null);
   let previousCardId = $state<number>(0);
+  let ultimaFirme = 0; // última carta que estuvo confirmada arriba de la cola
   let note = $state<Note | null>(null);
-  let rendered = $state<RenderCardResponse | null>(null);
+  let cara = $state.raw<Cara | null>(null);
   let questionHtml = $state<string>("");
   let answerHtml = $state<string>("");
 
@@ -69,7 +71,9 @@
   let jitterVar = $state<Variante | null>(null);
   let jitterOriginal = $state(false);
   let jitterBusy = $state(false);
-  let jitterAvisado = false;
+  const transformada = $derived(!!jitterVar && !jitterOriginal);
+  let motivo = $state("");
+  let tope = $state("");
   let jitterElegida: number | null = null;
   let jitterCfg = $state<JitterConfig | null>(null);
   let jitterModo = $state<Modo>(modoElegido());
@@ -124,10 +128,20 @@
   let moreMenuOpen = $state(false);
   let flagSubmenuOpen = $state(false);
 
+  // Repaso sin espera: la siguiente se pinta antes de que el servidor confirme la respuesta.
+  // `topQueued` es null mientras la carta en pantalla no esté confirmada arriba de la cola.
+  type Calificacion = { ease: 1 | 2 | 3 | 4; takenMs: number; answeredAt: number };
+  let pendiente = $state<Calificacion | null>(null); // tecla apretada antes de confirmar
+  let siguientes: QueuedCards_QueuedCard[] = [];
+  let turno = 0; // sube cada vez que se reemplaza lo que hay en pantalla
+  let pintado = 0; // sube cada vez que se pinta un anverso
+  let lecturas = 0; // lecturas de la cola en curso
+  let vivo = true;
+
   // Card iframe
   let iframeEl = $state<HTMLIFrameElement | null>(null);
   let iframeReady = $state(false);
-  let pendingRender: (() => void) | null = null;
+  let pendingRenders: (() => void)[] = [];
 
   // Build isolated reviewer document (uses real upstream `/_anki/css/reviewer.css` & `/_anki/js/reviewer.js` + MathJax 3)
   const reviewerSrcDoc = `<!doctype html>
@@ -143,7 +157,12 @@
 .aj-rotulo{font-size:.75em;text-transform:uppercase;letter-spacing:.08em;opacity:.6;margin-bottom:.4rem}
 .aj-alts{list-style:none;padding:0;margin:.8rem 0;text-align:left}
 .aj-alt{display:flex;gap:.6rem;padding:.5rem .7rem;margin:.3rem 0;border:1px solid rgba(128,128,128,.4);border-radius:8px;cursor:pointer}
-.aj-alt:hover{background:rgba(128,128,128,.12)}
+.aj-pista[hidden]{display:none!important}
+.aj-revelada .aj-alt{cursor:default}
+.aj-multi .aj-elegida{background:rgba(68,136,255,.15)}
+.aj-omitida{border:2px dashed #2a6}
+.aj-instruccion,.aj-situacion{margin:1rem auto .6rem}
+.aj-alts:not(.aj-revelada) .aj-alt:hover{background:rgba(128,128,128,.12)}
 .aj-letra{font-weight:700;min-width:1.2em}
 .aj-elegida{outline:2px solid #48f}
 .aj-ok{background:rgba(40,170,90,.22);border-color:#2a6}
@@ -151,6 +170,12 @@
 .aj-btn{border:1px solid rgba(128,128,128,.5);background:transparent;color:inherit;border-radius:8px;padding:.3rem .8rem;cursor:pointer}
 .aj-pista{margin-top:.6rem;padding:.5rem .8rem;border-left:3px solid #e90;text-align:left}
 .aj-justificacion{margin-top:1rem;padding:.6rem .9rem;background:rgba(128,128,128,.12);border-radius:8px;text-align:left;font-size:.92em}
+.aj-voz{max-width:40em;margin-left:auto;margin-right:auto;line-height:1.5}
+.aj-just-voz{font-style:italic;opacity:.68}
+.aj-escalera{max-width:40em;margin:1.1rem auto 0}
+.aj-confirmar,.aj-resumen{text-align:center;margin-top:.7rem;font-size:.85em}
+.aj-sello{font-size:.75em;opacity:.65;margin-left:.5em}
+.aj-btn[disabled]{opacity:.4;cursor:default}
   html, body { margin: 0; padding: 16px 20px; min-height: 100%; box-sizing: border-box; overflow-x: hidden; word-wrap: break-word; -webkit-user-select: text; user-select: text; }
   .card { margin: 0 auto; max-width: 900px; }
   .card img, .card video, .card svg { max-width: 100%; height: auto; }
@@ -218,7 +243,9 @@
     if (doc.body) {
       doc.body.classList.toggle("night-mode", dark);
       doc.body.classList.toggle("nightMode", dark);
-      doc.body.style.backgroundColor = dark ? "var(--canvas, #2c2c2c)" : "var(--canvas, #f5f5f5)";
+      const fondo = transformada ? (dark ? "#3b2330" : "#fde9f0") : "";
+      doc.documentElement.style.backgroundColor = fondo;
+      doc.body.style.backgroundColor = fondo || (dark ? "var(--canvas, #2c2c2c)" : "var(--canvas, #f5f5f5)");
       doc.body.style.color = dark ? "var(--fg, #fcfcfc)" : "var(--fg, #020202)";
     }
   }
@@ -226,20 +253,18 @@
   function handleIframeLoad() {
     iframeReady = true;
     syncIframeTheme();
-    if (pendingRender) {
-      const fn = pendingRender;
-      pendingRender = null;
-      fn();
-    }
+    const fns = pendingRenders;
+    pendingRenders = [];
+    for (const fn of fns) fn();
   }
 
   function runInCardFrame(fn: (win: any) => void) {
     if (iframeReady && iframeEl?.contentWindow) {
       fn(iframeEl.contentWindow as any);
     } else {
-      pendingRender = () => {
+      pendingRenders.push(() => {
         if (iframeEl?.contentWindow) fn(iframeEl.contentWindow as any);
-      };
+      });
     }
   }
 
@@ -251,8 +276,9 @@
     audioQueue = [];
     audioPaused = false;
     if (currentAudioEl) {
+      // No se vacía `src`: el elemento puede ser uno ya descargado que se vuelve a usar.
+      currentAudioEl.onended = currentAudioEl.onerror = null;
       currentAudioEl.pause();
-      currentAudioEl.src = "";
       currentAudioEl = null;
     }
     try {
@@ -267,7 +293,9 @@
     const tag = audioQueue.shift()!;
     if (tag.value.case === "soundOrVideo") {
       const filename = tag.value.value;
-      const audio = new Audio(`/${encodeURIComponent(filename)}`);
+      const listo = cara?.audios.get(filename);
+      const audio = listo && !listo.error ? listo : new Audio(`/${encodeURIComponent(filename)}`);
+      audio.currentTime = 0;
       currentAudioEl = audio;
       audioPaused = false;
       audio.onended = () => {
@@ -279,7 +307,7 @@
         playNextTag();
       };
       audio.play().catch(() => {
-        currentAudioEl = null;
+        if (currentAudioEl === audio) currentAudioEl = null;
       });
     } else if (tag.value.case === "tts") {
       const tts = tag.value.value;
@@ -304,7 +332,7 @@
   }
 
   function replayAudio() {
-    if (!rendered) return;
+    if (!cara) return;
     if (phase === "question") {
       playTags(questionAvTags);
     } else if (phase === "answer") {
@@ -334,7 +362,7 @@
 
   function playClickedAv(cmd: string) {
     // cmd format: `play:q:0` or `play:a:1`
-    if (!rendered) return;
+    if (!cara) return;
     const [, side, idxStr] = cmd.split(":");
     const idx = parseInt(idxStr, 10);
     const list = side === "q" ? questionAvTags : answerAvTags;
@@ -355,61 +383,6 @@
   // ============================================================================
   // Typed Answer Filter (faithful port of qt/aqt/reviewer.py)
   // ============================================================================
-
-  const TYPE_ANS_RE = /\[\[type:(.+?)\]\]/;
-
-  async function filterTypeAnswerQuestion(html: string): Promise<string> {
-    typeCorrect = null;
-    typeCombining = true;
-    typeIgnoreCase = false;
-    const match = html.match(TYPE_ANS_RE);
-    if (!match || !card || !note) return html;
-
-    let fld = match[1];
-    let clozeIdx: number | null = null;
-    const lastColon = fld.lastIndexOf(":");
-    if (lastColon !== -1) {
-      const modifiers = fld.slice(0, lastColon).split(":");
-      fld = fld.slice(lastColon + 1);
-      for (const mod of modifiers) {
-        if (mod === "cloze") clozeIdx = card.templateIdx + 1;
-        else if (mod === "nc") typeCombining = false;
-        else if (mod === "ci") typeIgnoreCase = true;
-      }
-    }
-
-    try {
-      const ntBytes = (await getNotetypeLegacy({ ntid: note.notetypeId }, { alertOnError: false })).json;
-      const nt = JSON.parse(new TextDecoder().decode(ntBytes));
-      const flds: Array<{ name: string; font: string; size: number }> = nt.flds ?? [];
-      const fIdx = flds.findIndex((f) => f.name === fld);
-      if (fIdx !== -1) {
-        let expected = note.fields[fIdx] ?? "";
-        if (clozeIdx !== null) {
-          expected = (
-            await extractClozeForTyping({ text: expected, ordinal: clozeIdx }, { alertOnError: false })
-          ).val;
-        }
-        typeCorrect = expected || "";
-        typeFont = flds[fIdx].font || "Arial";
-        typeSize = flds[fIdx].size || 20;
-      }
-    } catch {
-      // ignore
-    }
-
-    if (typeCorrect === null) {
-      const warn = clozeIdx ? "(empty cloze)" : `(unknown field ${fld})`;
-      return html.replace(TYPE_ANS_RE, warn);
-    }
-    if (!typeCorrect) {
-      return html.replace(TYPE_ANS_RE, "");
-    }
-    return html.replace(
-      TYPE_ANS_RE,
-      `<center><input type="text" id="typeans" autocomplete="off" style="font-family: '${typeFont}'; font-size: ${typeSize}px;"></center>`
-    );
-  }
 
   async function filterTypeAnswerAnswer(html: string): Promise<string> {
     if (!typeCorrect) {
@@ -469,9 +442,9 @@
 
   function scheduleAutoAdvanceForQuestion() {
     if (autoAdvanceTimer !== null) clearTimeout(autoAdvanceTimer);
-    if (!autoAdvanceEnabled || !deckConf?.secondsToShowQuestion) return;
+    if (store.pensarOpen || !autoAdvanceEnabled || !deckConf?.secondsToShowQuestion) return;
     autoAdvanceTimer = window.setTimeout(() => {
-      if (phase === "question" && autoAdvanceEnabled) {
+      if (phase === "question" && autoAdvanceEnabled && !store.pensarOpen) {
         void revealAnswer();
       }
     }, deckConf.secondsToShowQuestion * 1000);
@@ -479,10 +452,10 @@
 
   function scheduleAutoAdvanceForAnswer() {
     if (autoAdvanceTimer !== null) clearTimeout(autoAdvanceTimer);
-    if (!autoAdvanceEnabled || !deckConf?.secondsToShowAnswer) return;
+    if (store.pensarOpen || !autoAdvanceEnabled || !deckConf?.secondsToShowAnswer) return;
     autoAdvanceTimer = window.setTimeout(() => {
-      if (phase === "answer" && autoAdvanceEnabled) {
-        void rateCard(3);
+      if (phase === "answer" && autoAdvanceEnabled && !store.pensarOpen) {
+        rateCard(3);
       }
     }, deckConf.secondsToShowAnswer * 1000);
   }
@@ -511,89 +484,260 @@
     }
   }
 
-  async function loadNextCard() {
+  let enRepaso = $state(localStorage.getItem("en_repaso") !== "0");
+  let manana = $state.raw<Mazos>({});
+  let mazo = $state(store.currentDeckId);
+  let filtrado = $state(false);
+  let consulta = 0;
+  let consultaManana: AbortController | undefined;
+  const origen = $derived(filtrado && card?.originalDeckId ? Number(card.originalDeckId) : mazo);
+
+  async function actualizarManana() {
+    const actual = ++consulta;
+    consultaManana?.abort();
+    if (!enRepaso || !vivo) return;
+    consultaManana = new AbortController();
+    try {
+      const datos = await cargar(consultaManana.signal);
+      if (actual === consulta && vivo) manana = datos;
+    } catch {
+      // Si falla la consulta se conserva el último conteo.
+    }
+  }
+
+  // El mazo seleccionado se mantiene durante el repaso, aunque cambie el submazo de la carta.
+  async function leerMazo() {
+    try {
+      const actual = await getCurrentDeck({}, { alertOnError: false });
+      mazo = Number(actual.id) || store.currentDeckId;
+      filtrado = actual.kind.case === "filtered";
+    } catch {
+      mazo = store.currentDeckId;
+    }
+  }
+
+  function iniciarPregunta() {
+    if (store.pensarOpen || phase !== "question" || !vivo) return;
+    startCardTimer();
+    if (jitterBusy) return;
+    if (!deckConf?.disableAutoplay && questionAvTags.length) playTags(questionAvTags);
+    scheduleAutoAdvanceForQuestion();
+  }
+
+  const pensar = new Pensar(() => {
+    stopAudio();
+    clearTimers();
+    iframeEl?.blur();
+  }, () => {
+    iniciarPregunta();
+    const vez = pintado;
+    requestAnimationFrame(() => {
+      if (!vivo || store.hasOpenModal || vez !== pintado || phase !== "question") return;
+      const campo = iframeEl?.contentDocument?.getElementById("typeans");
+      (campo ?? iframeEl)?.focus();
+    });
+  });
+
+  // La prevista se puede revelar antes de confirmar. En ese caso el ejercicio se difiere.
+  function intentarPensar() {
+    if (vivo && topQueued && card && phase === "question" && !pendiente) {
+      void pensar.pregunta(Number(card.id), Number(card.noteId), comentariosOpen || moreMenuOpen);
+    }
+  }
+
+  function leerCola(): Promise<QueuedCards> {
+    return getQueuedCards({ fetchLimit: EN_COLA, intradayLearningOnly: false }, { alertOnError: false });
+  }
+
+  /** La misma carta, sin haberse respondido ni modificado desde que se leyó. */
+  function mismaCarta(a: Card, b: Card): boolean {
+    return a.id === b.id && a.reps === b.reps && a.mtimeSecs === b.mtimeSecs;
+  }
+
+  function aplicarCara(lista: Cara) {
+    cara = lista;
+    note = lista.nota;
+    questionHtml = lista.pregunta;
+    answerHtml = lista.reverso;
+    questionAvTags = lista.audioPregunta;
+    answerAvTags = lista.audioReverso;
+    deckConf = lista.config;
+    typeCorrect = lista.tipeo.esperado;
+    typeFont = lista.tipeo.fuente;
+    typeSize = lista.tipeo.tam;
+    typeCombining = lista.tipeo.combinar;
+    typeIgnoreCase = lista.tipeo.ignorarCaso;
+  }
+
+  function claseCuerpo(c: Card): string {
+    return `card card${c.templateIdx + 1}${store.isDark ? " nightMode night-mode" : ""}`;
+  }
+
+  function indiceCola(q: QueuedCards_Queue): number {
+    return q === QueuedCards_Queue.NEW ? 0 : q === QueuedCards_Queue.LEARNING ? 1 : 2;
+  }
+
+  /** Pinta el anverso de una entrada de la cola. No la da por confirmada. */
+  async function mostrar(entrada: QueuedCards_QueuedCard) {
+    const nueva = entrada.card;
+    if (!vivo || !nueva) return;
+    const mio = ++turno;
     stopAudio();
     clearTimers();
     moreMenuOpen = false;
     phase = "loading";
+    topQueued = null;
+    // Una prevista que resultó no ser la real no cuenta como carta anterior.
+    if (ultimaFirme && ultimaFirme !== Number(nueva.id)) previousCardId = ultimaFirme;
+    card = nueva;
+    note = null;
+    cara = null;
+    jitterVar = null;
+    motivo = "";
+    intervalLabels = ["", "", "", ""];
+    activeQueueIdx = indiceCola(entrada.queue);
+
+    // Con Jitter la carta se lee fresca, como siempre.
+    const conJitter = jitterActivo();
+    if (conJitter) olvidar(nueva.id);
 
     try {
-      const queued = await getQueuedCards({ fetchLimit: 5, intradayLearningOnly: false });
-      newCount = queued.newCount;
-      learnCount = queued.learningCount;
-      reviewCount = queued.reviewCount;
-
-      if (queued.cards.length === 0 || !queued.cards[0].card) {
-        if (card) previousCardId = Number(card.id);
-        card = null;
-        topQueued = null;
-        store.view = "overview";
-        return;
-      }
-
-      if (card && Number(card.id) !== Number(queued.cards[0].card.id)) {
-        previousCardId = Number(card.id);
-      }
-
-      const top = queued.cards[0];
-      const nextCard = top.card;
-      if (!nextCard) return;
-      topQueued = top;
-      card = nextCard;
-      activeQueueIdx =
-        top.queue === QueuedCards_Queue.NEW
-          ? 0
-          : top.queue === QueuedCards_Queue.LEARNING
-            ? 1
-            : 2;
-
-      const homeDeckId = nextCard.originalDeckId || nextCard.deckId;
-      const [noteResp, renderResp, deckResp, labelsResp] = await Promise.all([
-        getNote({ nid: nextCard.noteId }, { alertOnError: false }),
-        renderExistingCard({ cardId: nextCard.id, browser: false, partialRender: false }),
-        getDeck({ did: homeDeckId }, { alertOnError: false }).catch(() => null),
-        top.states ? describeNextStates(top.states, { alertOnError: false }) : Promise.resolve({ vals: ["", "", "", ""] }),
-      ]);
-
-      const dcid = deckResp?.kind.case === "normal" ? deckResp.kind.value.configId : BigInt(1);
-      const rawQ = nodesToHtml(renderResp.questionNodes);
-      const rawA = nodesToHtml(renderResp.answerNodes);
-      const [dconfResp, qAv, aAv] = await Promise.all([
-        getDeckConfig({ dcid }, { alertOnError: false }).catch(() => null),
-        extractAvTags({ text: rawQ, questionSide: true }, { alertOnError: false }),
-        extractAvTags({ text: rawA, questionSide: false }, { alertOnError: false }),
-      ]);
-
-      note = noteResp;
-      rendered = renderResp;
-      questionHtml = qAv.text;
-      answerHtml = aAv.text;
-      questionAvTags = qAv.avTags;
-      answerAvTags = aAv.avTags;
-      deckConf = dconfResp?.config ?? null;
-      intervalLabels = labelsResp.vals.length === 4 ? labelsResp.vals : ["", "", "", ""];
-
+      const lista = await prepararCara(nueva);
+      if (mio !== turno || !vivo) return;
+      aplicarCara(lista);
+      if (!conJitter) void revisarCara(nueva, lista);
       await showQuestionSide();
     } catch (err) {
+      if (mio !== turno || !vivo) return;
       store.toast(err instanceof Error ? err.message : "Failed to load next card", "error");
       store.view = "overview";
     }
   }
 
-  function pintarPregunta(qh: string, ah: string) {
+  /** Una sincronización hecha fuera del navegador no avisa: la carta pintada se vuelve a comprobar. */
+  async function revisarCara(c: Card, lista: Cara) {
+    const mio = turno;
+    if (!(await cambio(c.id, lista)) || mio !== turno || cara !== lista || !vivo) return;
+    olvidarNota(c.noteId);
+    const fresca = await prepararCara(c).catch(() => null);
+    if (!fresca || mio !== turno || cara !== lista || !vivo) return;
+    descartarPendiente(); // se había apretado sobre el texto viejo
+    aplicarCara(fresca);
+    await showQuestionSide();
+  }
+
+  /** La entrada está arriba de la cola del servidor: sus estados sirven para calificar. */
+  function confirmar(entrada: QueuedCards_QueuedCard) {
+    topQueued = entrada;
+    card = entrada.card!;
+    ultimaFirme = Number(card.id);
+    activeQueueIdx = indiceCola(entrada.queue);
+    if (cara && (card.flags & 7) !== flagActual) {
+      flagActual = card.flags & 7;
+      runInCardFrame((win) => win._drawFlag?.(flagActual));
+    }
+    if (entrada.states) {
+      void describeNextStates(entrada.states, { alertOnError: false })
+        .then((r) => {
+          if (topQueued === entrada && r.vals.length === 4) intervalLabels = r.vals;
+        })
+        .catch(() => {});
+    }
+    intentarPensar();
+    if (pendiente && phase === "answer") {
+      const nota = pendiente;
+      pendiente = null;
+      responder(nota);
+    }
+  }
+
+  function descartarPendiente() {
+    if (!pendiente) return;
+    pendiente = null;
+    store.toast("La calificación no se guardó: califica de nuevo", "warning", 5000);
+  }
+
+  /** Ajusta la pantalla a la cola fresca del servidor. */
+  function adoptar(cola: QueuedCards) {
+    newCount = cola.newCount;
+    learnCount = cola.learningCount;
+    reviewCount = cola.reviewCount;
+
+    const top = cola.cards[0];
+    siguientes = cola.cards.slice(1);
+    if (!top?.card) {
+      descartarPendiente();
+      if (card) previousCardId = Number(card.id);
+      card = null;
+      topQueued = null;
+      if (vivo) store.view = "overview";
+      return;
+    }
+    adelantar(siguientes);
+    if (phase === "transition" || !card || !mismaCarta(card, top.card)) {
+      descartarPendiente();
+      void mostrar(top);
+    }
+    confirmar(top);
+    void actualizarManana();
+  }
+
+  async function loadNextCard() {
+    const mio = ++turno;
+    descartarPendiente();
+    stopAudio();
+    clearTimers();
+    moreMenuOpen = false;
+    phase = "transition";
+    topQueued = null;
+
+    lecturas++;
+    try {
+      // Sin esto la cola podría leerse antes de que se guarde la respuesta en vuelo.
+      while (store.respuestaPendiente) await store.respuestaPendiente;
+      if (mio !== turno) return;
+      const cola = await leerCola();
+      if (mio === turno && vivo) adoptar(cola);
+    } catch (err) {
+      if (mio !== turno || !vivo) return;
+      store.toast(err instanceof Error ? err.message : "Failed to load next card", "error");
+      store.view = "overview";
+    } finally {
+      lecturas--;
+    }
+  }
+
+  /** La carta en pantalla quedó sin confirmar (falló la red): se vuelve a leer la cola. */
+  async function sincronizar() {
+    const mio = turno;
+    lecturas++;
+    try {
+      const cola = await leerCola();
+      if (mio === turno) adoptar(cola);
+    } catch {
+      if (mio === turno) descartarPendiente();
+    } finally {
+      lecturas--;
+    }
+  }
+
+  function pintarPregunta(qh: string, ah: string, alPintar?: () => void) {
     runInCardFrame((win) => {
       syncIframeTheme();
       if (typeof win._showQuestion === "function") {
         win._showQuestion(qh, ah, frameBodyClass);
+        // reviewer.js pinta en cola: lo que se encola después corre con la carta ya visible.
+        if (alPintar) win._queueAction?.(alPintar);
       } else {
         const qa = win.document.getElementById("qa");
         if (qa) qa.innerHTML = qh;
+        alPintar?.();
       }
       if (typeof win._drawFlag === "function") win._drawFlag(flagActual);
       if (typeof win._drawMark === "function") win._drawMark(marcadaActual);
       setTimeout(() => {
         const inp = win.document.getElementById("typeans") as HTMLInputElement | null;
-        inp?.focus();
+        if (!store.pensarOpen && phase === "question") inp?.focus();
       }, 60);
     });
   }
@@ -610,7 +754,6 @@
   async function cambiarModoModelo() {
     elegirModo(jitterModo);
     if (jitterModelo) elegirModelo(jitterModelo);
-    jitterAvisado = false;
     if (phase === "question" && jitterOn) await showQuestionSide();
   }
 
@@ -623,36 +766,25 @@
     }
   });
 
-  // Con Jitter encendido el fondo de la carta se tiñe de rosado, para que se note.
-  $effect(() => {
-    const on = jitterOn;
-    const dark = store.isDark;
-    runInCardFrame((win) => {
-      const color = on ? (dark ? "#3b2330" : "#fde9f0") : "";
-      win.document.documentElement.style.background = color;
-      win.document.body.style.background = color;
-    });
-  });
-
   function respuestaHtml(): string {
-    const css = `<style>${rendered?.css ?? ""}</style>`;
+    const css = `<style>${cara?.css ?? ""}</style>`;
     if (jitterVar && !jitterOriginal) return `${css}${marcarElegida(jitterVar.respuesta)}<hr class="aj-sep">${aFinalHtml}`;
     return `${css}${aFinalHtml}`;
   }
 
   async function showQuestionSide() {
-    if (!card || !rendered || !note) return;
+    if (!card || !cara || !note) return;
+    const vez = ++pintado;
     phase = "question";
     typedAnswer = "";
-    startCardTimer();
+    intentarPensar();
+    clearTimers();
 
-    const qWithBtns = replaceAvPlaceholders(questionHtml);
-    const qFinal = await filterTypeAnswerQuestion(qWithBtns);
-    const css = `<style>${rendered.css}</style>`;
+    const css = `<style>${cara.css}</style>`;
     frameCss = css;
-    qOrigHtml = css + qFinal;
+    qOrigHtml = css + replaceAvPlaceholders(questionHtml);
     aPreHtml = answerHtml;
-    frameBodyClass = `card card${card.templateIdx + 1}${store.isDark ? " nightMode night-mode" : ""}`;
+    frameBodyClass = claseCuerpo(card);
     flagActual = card.flags & 7;
     marcadaActual = note.tags.some((t) => t.toLowerCase() === "marked");
 
@@ -663,7 +795,9 @@
     }
     jitterVar = null;
     jitterElegida = null;
+    motivo = "";
     jitterOn = jitterActivo();
+    jitterBusy = false;
 
     if (jitterOn) {
       // Precarga de las próximas cartas en segundo plano (no espera).
@@ -675,24 +809,33 @@
         aPreHtml,
       );
       jitterBusy = true;
-      const r = await pedirVariante(cardId);
+      cardStartMs = Date.now();
+      const r = await pedirVariante(cardId, note.mtimeSecs);
+      if (vez !== pintado || !vivo) return;
       jitterBusy = false;
-      if (!card || Number(card.id) !== cardId || phase !== "question") return;
+      if ("error" in r && r.tope) tope = r.error;
+      if (phase !== "question") return;
       if ("variante" in r) {
         jitterVar = r.variante;
-      } else if ("error" in r && !jitterAvisado) {
-        jitterAvisado = true;
-        store.toast(`Jitter: ${r.error}`, "warning");
+        if (!r.variante.cache) tope = "";
+      } else if (!("error" in r && r.tope)) {
+        motivo = "excluida" in r ? r.excluida : r.error;
       }
     }
-    pintarPregunta(jitterVar && !jitterOriginal ? css + jitterVar.pregunta : qOrigHtml, aPreHtml);
+    pintarPregunta(
+      jitterVar && !jitterOriginal ? css + jitterVar.pregunta : qOrigHtml,
+      aPreHtml,
+      // El cronómetro cuenta desde que la pregunta se ve.
+      jitterOn
+        ? undefined
+        : () => {
+            if (vez !== pintado || store.pensarOpen) return;
+            cardStartMs = Date.now();
+            elapsedSecs = 0;
+          },
+    );
 
-    const autoplay = deckConf ? !deckConf.disableAutoplay : true;
-    if (autoplay && questionAvTags.length > 0) {
-      playTags(questionAvTags);
-    }
-
-    scheduleAutoAdvanceForQuestion();
+    iniciarPregunta();
     pluginManager.emit("card:shown", {
       cardId: Number(card.id),
       noteId: Number(card.noteId),
@@ -722,13 +865,27 @@
     if (!card) return;
     const on = alternarJitter();
     store.toast(on ? "Jitter activado" : "Jitter desactivado");
-    jitterAvisado = false;
     if (phase === "question") await showQuestionSide();
     else jitterOn = on;
   }
 
+  /** `clase` solo hace falta si en el iframe quedó pintada otra carta. */
+  function pintarRespuesta(clase?: string) {
+    const html = respuestaHtml();
+    runInCardFrame((win) => {
+      if (typeof win._showAnswer === "function") {
+        win._showAnswer(html, clase);
+      } else {
+        const qa = win.document.getElementById("qa");
+        if (qa) qa.innerHTML = html;
+      }
+    });
+  }
+
   async function revealAnswer() {
-    if (phase !== "question" || !card || !rendered) return;
+    if (store.pensarOpen || phase !== "question" || !card || !cara) return;
+
+    if (jitterBusy) motivo = "Revelaste antes de que llegara la variante";
 
     // Capture typed answer if present in card iframe
     try {
@@ -741,22 +898,18 @@
     }
 
     phase = "answer";
+    adelantar(siguientes); // renueva lo que haya caducado mientras se pensaba
     if (deckConf?.stopTimerOnAnswer) {
       timerStopped = true;
     }
 
+    const mio = turno;
     const aWithBtns = replaceAvPlaceholders(answerHtml);
-    aFinalHtml = await filterTypeAnswerAnswer(aWithBtns);
-    const aHtml = respuestaHtml();
-
-    runInCardFrame((win) => {
-      if (typeof win._showAnswer === "function") {
-        win._showAnswer(aHtml);
-      } else {
-        const qa = win.document.getElementById("qa");
-        if (qa) qa.innerHTML = aHtml;
-      }
-    });
+    aFinalHtml = aWithBtns.replace(TYPE_ANS_RE, "");
+    const comparada = await filterTypeAnswerAnswer(aWithBtns).catch(() => aFinalHtml);
+    if (mio !== turno || phase !== "answer" || !vivo) return;
+    aFinalHtml = comparada;
+    pintarRespuesta();
 
     const autoplay = deckConf ? !deckConf.disableAutoplay : true;
     if (autoplay && answerAvTags.length > 0) {
@@ -766,13 +919,48 @@
     scheduleAutoAdvanceForAnswer();
   }
 
-  async function rateCard(ease: 1 | 2 | 3 | 4) {
-    if (phase !== "answer" || !card || !topQueued?.states) return;
+  function rateCard(ease: 1 | 2 | 3 | 4) {
+    if (store.pensarOpen || phase !== "answer" || !card || pendiente || store.deshaciendo) return;
     if (interruptAudioOnAnswer) stopAudio();
     clearTimers();
-    phase = "transition";
 
-    const states: SchedulingStates = topQueued.states;
+    const maxMs = (deckConf?.capAnswerTimeToSecs ?? 60) * 1000;
+    const takenMs = Math.min(Math.max(100, Date.now() - cardStartMs), maxMs);
+    const nota: Calificacion = { ease, takenMs, answeredAt: Date.now() };
+
+    if (topQueued?.states) {
+      responder(nota);
+      return;
+    }
+    // Falta la confirmación: la tecla se guarda y se envía cuando llegue.
+    pendiente = nota;
+    if (lecturas === 0) void sincronizar();
+  }
+
+  /** Una sola respuesta en vuelo: `topQueued` queda en null hasta releer la cola. */
+  function responder(nota: Calificacion) {
+    const envio: Promise<boolean> = enviarRespuesta(nota).finally(() => {
+      if (store.respuestaPendiente === envio) store.respuestaPendiente = null;
+    });
+    store.respuestaPendiente = envio;
+  }
+
+  function fotoRespondida(takenMs: number) {
+    return {
+      carta: card!,
+      cara: cara!,
+      anterior: previousCardId,
+      aFinalHtml,
+      jitterVar,
+      jitterOriginal,
+      jitterElegida,
+      motivo,
+      takenMs,
+    };
+  }
+
+  async function enviarRespuesta({ ease, takenMs, answeredAt }: Calificacion): Promise<boolean> {
+    const states = topQueued!.states!;
     const nextState =
       ease === 1 ? states.again : ease === 2 ? states.hard : ease === 3 ? states.good : states.easy;
     const rating =
@@ -784,127 +972,232 @@
             ? CardAnswer_Rating.GOOD
             : CardAnswer_Rating.EASY;
 
-    const maxMs = (deckConf?.capAnswerTimeToSecs ?? 60) * 1000;
-    const takenMs = Math.min(Math.max(100, Date.now() - cardStartMs), maxMs);
-
-    try {
-      await answerCard({
-        cardId: card.id,
+    const previa = fotoRespondida(takenMs);
+    const { carta } = previa;
+    const prepararEjercicio = pensar.activo && ease === 1 && carta.ctype === 2;
+    topQueued = null;
+    const envio = answerCard(
+      {
+        cardId: carta.id,
         currentState: states.current,
         newState: nextState,
         rating,
-        answeredAtMillis: BigInt(Date.now()),
+        answeredAtMillis: BigInt(answeredAt),
         millisecondsTaken: takenMs,
-      });
+      },
+      { ...CAMBIO_PROPIO, alertOnError: false },
+    );
+
+    // Con Jitter la siguiente se carga recién después de confirmar, como siempre.
+    const prevista = siguientes[0];
+    if (prevista?.card && !jitterActivo()) {
+      void mostrar(prevista);
+    } else {
+      turno++;
+      phase = "transition";
+    }
+    const mio = turno;
+
+    lecturas++;
+    try {
+      try {
+        await envio;
+      } catch (err) {
+        await recuperar(previa, mio, err instanceof Error ? err.message : String(err));
+        return false;
+      }
 
       pluginManager.emit("card:answered", {
-        cardId: Number(card.id),
-        noteId: Number(card.noteId),
-        deckId: Number(card.deckId),
+        cardId: Number(carta.id),
+        noteId: Number(carta.noteId),
+        deckId: Number(carta.deckId),
         ease,
         takenMs,
       });
-
+      olvidar(carta.id);
       if (nextState) {
-        const leech = await stateIsLeech(nextState, { alertOnError: false }).catch(() => ({ val: false }));
-        if (leech.val) {
-          store.toast("Card marked as a leech!", "warning");
-        }
+        void stateIsLeech(nextState, { alertOnError: false })
+          .then((leech) => {
+            if (!leech.val) return;
+            olvidarNota(carta.noteId);
+            store.toast("Card marked as a leech!", "warning");
+          })
+          .catch(() => {});
       }
-      await loadNextCard();
-    } catch (err) {
-      store.toast(err instanceof Error ? err.message : "Failed to record answer", "error");
-      phase = "answer";
+
+      try {
+        // Primero sale la lectura de la cola. Preparar el ejercicio nunca retiene la confirmación.
+        const lectura = leerCola();
+        if (vivo) void pensar.respondida(Number(carta.id), Number(carta.noteId), prepararEjercicio, answeredAt);
+        const cola = await lectura;
+        if (mio === turno) adoptar(cola);
+      } catch (err) {
+        if (mio !== turno) return true;
+        descartarPendiente();
+        store.toast("La respuesta se guardó, pero no se pudo leer la cola", "error", 6000);
+        if (phase === "transition" && vivo) store.view = "overview";
+      }
+      return true;
+    } finally {
+      lecturas--;
     }
+  }
+
+  /** `answerCard` falló: se vuelve a la carta que no se guardó. */
+  async function recuperar(previa: ReturnType<typeof fotoRespondida>, mio: number, motivo: string) {
+    const aviso = () => store.toast(`No se pudo guardar la respuesta: ${motivo}`, "error", 8000);
+    if (!vivo && pendiente) {
+      pendiente = null;
+      store.toast("Tampoco se envió la calificación de la carta siguiente", "warning", 8000);
+    }
+    // Si ya se recargó o se salió del repaso, basta el aviso: la cola del servidor manda.
+    if (mio !== turno || !vivo) return aviso();
+
+    descartarPendiente(); // era para la carta prevista, que se va
+    const vuelta = ++turno;
+    phase = "transition";
+    const cola = await leerCola().catch(() => null);
+    if (vuelta !== turno || !vivo) return aviso();
+
+    const top = cola?.cards[0]?.card;
+    if (!cola || (top && mismaCarta(previa.carta, top))) {
+      aviso();
+      volverARespuesta(previa);
+    } else {
+      // Puede que se haya guardado y solo se perdiera la confirmación: se muestra la que toca.
+      store.toast(`La respuesta no se confirmó: ${motivo}. Revisa la carta que aparece`, "error", 8000);
+    }
+    if (cola) adoptar(cola);
+  }
+
+  function volverARespuesta(previa: ReturnType<typeof fotoRespondida>) {
+    stopAudio();
+    clearTimers();
+    card = previa.carta;
+    previousCardId = previa.anterior;
+    aplicarCara(previa.cara);
+    aFinalHtml = previa.aFinalHtml;
+    jitterVar = previa.jitterVar;
+    jitterOriginal = previa.jitterOriginal;
+    jitterElegida = previa.jitterElegida;
+    motivo = previa.motivo;
+    frameBodyClass = claseCuerpo(previa.carta);
+    flagActual = previa.carta.flags & 7;
+    marcadaActual = previa.cara.nota.tags.some((t) => t.toLowerCase() === "marked");
+    cardStartMs = Date.now() - previa.takenMs;
+    timerStopped = true;
+    phase = "answer";
+    pintarRespuesta(frameBodyClass);
+    runInCardFrame((win) => {
+      win._drawFlag?.(flagActual);
+      win._drawMark?.(marcadaActual);
+    });
   }
 
   // ============================================================================
   // Card Actions (Flag, Mark, Bury, Suspend, Delete, Forget, Set Due Date)
   // ============================================================================
 
-  async function setFlag(flag: number) {
-    if (!card) return;
+  /** Las acciones sobre la carta esperan a que se confirme; si cambió, no se aplican. */
+  async function cartaFirme(): Promise<Card | null> {
     moreMenuOpen = false;
-    const currentFlag = card.flags & 7;
+    if (!card || !note || pendiente || (phase !== "question" && phase !== "answer")) return null;
+    const mio = turno;
+    while (store.respuestaPendiente) await store.respuestaPendiente;
+    if (mio !== turno) {
+      store.toast("La carta cambió: repite la acción", "warning");
+      return null;
+    }
+    return card;
+  }
+
+  async function setFlag(flag: number) {
+    const c = await cartaFirme();
+    if (!c) return;
+    const currentFlag = c.flags & 7;
     const nextFlag = currentFlag === flag ? 0 : flag;
-    await setCardFlagRpc({ flag: nextFlag, cardIds: [card.id] });
-    card.flags = (card.flags & ~7) | nextFlag;
-    runInCardFrame((win) => win._drawFlag?.(nextFlag));
+    await setCardFlagRpc({ flag: nextFlag, cardIds: [c.id] }, CAMBIO_PROPIO);
+    olvidar(c.id);
+    c.flags = (c.flags & ~7) | nextFlag;
+    if (card?.id === c.id) {
+      flagActual = nextFlag;
+      runInCardFrame((win) => win._drawFlag?.(nextFlag));
+    }
     store.toast(nextFlag === 0 ? "Flag removed" : `Flag set: ${FLAG_NAMES[nextFlag]}`);
   }
 
   async function toggleMark() {
-    if (!note) return;
-    moreMenuOpen = false;
-    const has = note.tags.some((t) => t.toLowerCase() === "marked");
+    if (!(await cartaFirme()) || !note) return;
+    const n = note;
+    const has = n.tags.some((t) => t.toLowerCase() === "marked");
     if (has) {
-      await removeNoteTags({ noteIds: [note.id], tags: "marked" });
-      note.tags = note.tags.filter((t) => t.toLowerCase() !== "marked");
-      runInCardFrame((win) => win._drawMark?.(false));
-      store.toast("Unmarked note");
+      await removeNoteTags({ noteIds: [n.id], tags: "marked" }, CAMBIO_PROPIO);
+      n.tags = n.tags.filter((t) => t.toLowerCase() !== "marked");
     } else {
-      await addNoteTags({ noteIds: [note.id], tags: "marked" });
-      note.tags = [...note.tags, "marked"];
-      runInCardFrame((win) => win._drawMark?.(true));
-      store.toast("Marked note");
+      await addNoteTags({ noteIds: [n.id], tags: "marked" }, CAMBIO_PROPIO);
+      n.tags = [...n.tags, "marked"];
     }
+    olvidarNota(n.id);
+    adelantar(siguientes);
+    if (note === n) {
+      marcadaActual = !has;
+      runInCardFrame((win) => win._drawMark?.(!has));
+    }
+    store.toast(has ? "Unmarked note" : "Marked note");
   }
 
+  // En las que siguen, el cambio sube la revisión y el efecto de abajo carga la siguiente una vez.
   async function buryCardOrNote(isNote: boolean) {
-    if (!card) return;
-    moreMenuOpen = false;
+    const c = await cartaFirme();
+    if (!c) return;
     await buryOrSuspendCards({
-      cardIds: [card.id],
-      noteIds: isNote ? [card.noteId] : [],
+      cardIds: [c.id],
+      noteIds: isNote ? [c.noteId] : [],
       mode: BuryOrSuspendCardsRequest_Mode.BURY_USER,
     });
     store.toast(isNote ? "Note buried" : "Card buried");
-    await loadNextCard();
   }
 
   async function suspendCardOrNote(isNote: boolean) {
-    if (!card) return;
-    moreMenuOpen = false;
+    const c = await cartaFirme();
+    if (!c) return;
     await buryOrSuspendCards({
-      cardIds: [card.id],
-      noteIds: isNote ? [card.noteId] : [],
+      cardIds: [c.id],
+      noteIds: isNote ? [c.noteId] : [],
       mode: BuryOrSuspendCardsRequest_Mode.SUSPEND,
     });
     store.toast(isNote ? "Note suspended" : "Card suspended");
-    await loadNextCard();
   }
 
   async function deleteCurrentNote() {
-    if (!card) return;
-    moreMenuOpen = false;
+    const c = await cartaFirme();
+    if (!c) return;
     const ok = await store.confirm("Delete the current note and all its cards?", "Delete Note", {
       danger: true,
       confirmLabel: "Delete",
     });
     if (!ok) return;
-    await removeNotes({ noteIds: [card.noteId], cardIds: [] });
+    await removeNotes({ noteIds: [c.noteId], cardIds: [] });
     store.toast("Note deleted");
-    await loadNextCard();
   }
 
   async function forgetCurrentCard() {
-    if (!card) return;
-    moreMenuOpen = false;
+    const c = await cartaFirme();
+    if (!c) return;
     const ok = await store.confirm("Reset this card to New?", "Forget Card");
     if (!ok) return;
     await scheduleCardsAsNew({
-      cardIds: [card.id],
+      cardIds: [c.id],
       log: true,
       restorePosition: true,
       resetCounts: false,
     });
     store.toast("Card reset to New");
-    await loadNextCard();
   }
 
   async function handleSetDueDate() {
-    if (!card) return;
-    moreMenuOpen = false;
+    const c = await cartaFirme();
+    if (!c) return;
     const days = await store.prompt(
       "Show in how many days? (e.g. 0 = today, 3 = in 3 days, 1-5 = random range, 3! = also update interval)",
       "0",
@@ -912,9 +1205,8 @@
     );
     if (!days || !days.trim()) return;
     try {
-      await setDueDate({ cardIds: [card.id], days: days.trim() });
+      await setDueDate({ cardIds: [c.id], days: days.trim() });
       store.toast("Due date updated");
-      await loadNextCard();
     } catch (err) {
       store.toast(err instanceof Error ? err.message : "Invalid due date format", "error");
     }
@@ -978,12 +1270,27 @@
     }
     if (mod || ev.altKey) return;
 
+    if (phase === "question" && transformada) {
+      const doc = iframeEl?.contentDocument;
+      const eunacom = (jitterVar?.modo ?? jitterModo) === "eunacom";
+      const opcion = eunacom && /^[1-5]$/.test(k);
+      if (k === "p" || opcion) {
+        const selector = opcion ? `.aj-alts .aj-alt[data-i="${Number(k) - 1}"]` : ".aj-escalera .aj-btn:not(:disabled)";
+        const destino = doc?.querySelector<HTMLElement>(selector);
+        if (destino) {
+          ev.preventDefault?.();
+          destino.click();
+          return;
+        }
+      }
+    }
+
     if (k === " " || k === "Enter") {
       ev.preventDefault?.();
       if (phase === "question") {
         void revealAnswer();
       } else if (phase === "answer" && store.spacebarRatesCard) {
-        void rateCard(3);
+        rateCard(3);
       }
       return;
     }
@@ -993,7 +1300,7 @@
       for (const ease of [1, 2, 3, 4] as const) {
         if (store.answerKeys[ease] && k === store.answerKeys[ease]) {
           ev.preventDefault?.();
-          void rateCard(ease);
+          rateCard(ease);
           return;
         }
       }
@@ -1012,7 +1319,7 @@
       replayAudio();
     } else if (k === "u") {
       ev.preventDefault?.();
-      void performUndo().then(() => loadNextCard());
+      void performUndo();
     } else if (k === "*") {
       ev.preventDefault?.();
       void toggleMark();
@@ -1078,6 +1385,7 @@
   }
 
   function onWindowMessage(ev: MessageEvent) {
+    if (store.pensarOpen) return;
     if (!ev.data || (ev.source !== iframeEl?.contentWindow && ev.origin !== window.location.origin)) return;
     if (ev.data.type === "cardly:reviewer-cmd") {
       const cmd = String(ev.data.cmd ?? "");
@@ -1095,8 +1403,15 @@
 
   // Lifecycle effects
   $effect(() => {
-    void loadPreferences().then(() => loadNextCard());
+    vivo = true;
+    if (untrack(() => enRepaso)) void leerMazo();
+    void loadPreferences().then(() => {
+      if (vivo) void loadNextCard();
+    });
     return () => {
+      vivo = false;
+      consultaManana?.abort();
+      pensar.salir();
       stopAudio();
       clearTimers();
     };
@@ -1107,15 +1422,14 @@
     syncIframeTheme();
   });
 
-  // Reload card content if note was edited via Edit Current or Undo
-  let lastRev = store.opRevision;
+  // Editar, deshacer o un cambio externo recargan la carta. La respuesta, la bandera y la marca
+  // propias no cuentan (`externalRevision`).
+  let lastRev = store.externalRevision;
   $effect(() => {
-    const rev = store.opRevision;
+    const rev = store.externalRevision;
     if (rev !== lastRev) {
       lastRev = rev;
-      if (phase === "question" || phase === "answer") {
-        void loadNextCard();
-      }
+      untrack(() => void loadNextCard());
     }
   });
 </script>
@@ -1129,7 +1443,12 @@
   }}
 />
 
-<main class="reviewer-screen" class:jitter-tinte={jitterOn} class:jitter-tinte-oscuro={jitterOn && store.isDark}>
+<main class="reviewer-screen" class:jitter-tinte={transformada} class:jitter-tinte-oscuro={transformada && store.isDark}>
+  {#if enRepaso}<BarraManana datos={manana[origen]} />{/if}
+  {#if jitterOn && tope}<div class="aviso-jitter" role="status">{tope}</div>{/if}
+  {#if jitterOn && !transformada && (motivo || jitterOriginal)}
+    <div class="aviso-jitter">Original · {motivo || "Elegiste ver la original"}</div>
+  {/if}
   <div class="card-stage">
     <iframe
       bind:this={iframeEl}
@@ -1162,6 +1481,15 @@
       >
         Jitter {jitterOn ? "●" : "○"}
       </button>
+      <button class="anki-btn" aria-pressed={pensar.activo} onclick={() => pensar.alternar()}>
+        Pensar {pensar.activo ? "●" : "○"}
+      </button>
+      <button class="anki-btn" aria-pressed={enRepaso} onclick={() => {
+        enRepaso = !enRepaso;
+        localStorage.setItem("en_repaso", enRepaso ? "1" : "0");
+        if (enRepaso) void leerMazo();
+        void actualizarManana();
+      }}>Mañana {enRepaso ? "●" : "○"}</button>
       {#if jitterOn}
         <select class="jitter-sel" title="Modo (prompt)" bind:value={jitterModo} onchange={cambiarModoModelo}>
           {#each jitterCfg?.modos ?? MODOS_POR_DEFECTO as m}<option value={m.id}>{m.label}</option>{/each}
@@ -1200,7 +1528,7 @@
           </button>
         </div>
       {:else if phase === "answer"}
-        <div class="ease-row">
+        <div class="ease-row" aria-busy={pendiente !== null}>
           {#each [
             { ease: 1 as const, label: "Again", ivl: intervalLabels[0] },
             { ease: 2 as const, label: "Hard", ivl: intervalLabels[1] },
@@ -1214,6 +1542,7 @@
               <button
                 class="anki-btn ease-btn"
                 class:default-ease={btn.isDefault}
+                class:pendiente={pendiente?.ease === btn.ease}
                 data-ease={btn.ease}
                 title={`Shortcut: ${store.answerKeys[btn.ease] ?? btn.ease}`}
                 onclick={() => rateCard(btn.ease)}
@@ -1361,11 +1690,14 @@
   </footer>
 </main>
 
+{#if pensar.abierto}<PensarOverlay {pensar} />{/if}
+
 {#if card}
   <Comentarios cardId={Number(card.id)} noteId={Number(card.noteId)} bind:open={comentariosOpen} />
 {/if}
 
 <style>
+  .aviso-jitter { padding: 4px 12px; font-size: 13px; text-align: center; overflow-wrap: anywhere; }
   .jitter-on { font-weight: 600; }
   .reviewer-screen.jitter-tinte { background: #fde9f0; }
   .reviewer-screen.jitter-tinte-oscuro { background: #3b2330; }
@@ -1472,6 +1804,11 @@
   .ease-btn.default-ease {
     border-color: var(--border-focus);
   }
+  .ease-btn.pendiente {
+    outline: 2px solid var(--border-focus);
+    outline-offset: 1px;
+    opacity: 0.6;
+  }
   .more-anchor {
     position: relative;
     display: flex;
@@ -1542,13 +1879,14 @@
   @media (max-width: 640px) {
     .reviewer-bottom {
       display: grid;
-      grid-template-columns: 1fr 1fr;
+      grid-template-columns: minmax(0, 1fr) auto;
       align-items: center;
       gap: 8px;
       padding: 8px calc(10px + var(--safe-right)) calc(10px + var(--safe-bottom)) calc(10px + var(--safe-left));
       min-height: auto;
     }
     .bottom-left {
+      gap: 4px;
       justify-self: start;
       order: 1;
     }

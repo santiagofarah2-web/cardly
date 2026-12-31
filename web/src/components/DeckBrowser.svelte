@@ -1,4 +1,7 @@
 <script lang="ts">
+  import BarraManana from "./BarraManana.svelte";
+  import { cargar, type Mazos } from "../lib/manana";
+
   import {
     addOrUpdateDeckLegacy,
     deckTree,
@@ -16,6 +19,17 @@
   import { PluginSlot, pluginManager } from "../lib/plugins";
   import { store } from "../lib/store.svelte";
   import Icon from "./Icon.svelte";
+
+  let enLista = $state(localStorage.getItem("en_lista_de_mazos") !== "0");
+  let manana = $state.raw<Mazos>({});
+  let consulta = 0;
+
+  function actualizarManana() {
+    const actual = ++consulta;
+    if (enLista) void cargar().then((datos) => {
+      if (actual === consulta) manana = datos;
+    }).catch(() => {});
+  }
 
   interface FlatDeckRow {
     node: DeckTreeNode;
@@ -49,6 +63,7 @@
   }
 
   async function loadDecks() {
+    actualizarManana();
     try {
       const nowSecs = BigInt(Math.floor(Date.now() / 1000));
       const [tree, current, studied] = await Promise.all([
@@ -208,6 +223,7 @@
               <div class="col-count" role="columnheader">New</div>
               <div class="col-count" role="columnheader">Learn</div>
               <div class="col-count" role="columnheader">Due</div>
+              {#if enLista}<div class="col-manana" role="columnheader">Mañana</div>{/if}
             </div>
             <div class="col-opts" role="columnheader" aria-label="Options"></div>
           </div>
@@ -278,6 +294,11 @@
                     <span class="col-count" data-col="due">
                       <span class={node.reviewCount > 0 ? "review-count" : "zero-count"}>{node.reviewCount}</span>
                     </span>
+                    {#if enLista}
+                      <span class="col-manana">
+                        {#if manana[did]}<BarraManana datos={manana[did]} compacta />{/if}
+                      </span>
+                    {/if}
                   </span>
                 </button>
                 <div class="col-opts">
@@ -306,6 +327,10 @@
   </div>
 
   <footer class="bottom-bar">
+    <button class="anki-btn" aria-pressed={enLista} onclick={() => {
+      enLista = !enLista;
+      localStorage.setItem("en_lista_de_mazos", enLista ? "1" : "0");
+    }}>Mañana {enLista ? "●" : "○"}</button>
     <button class="anki-btn" onclick={handleCreateDeck}>Create Deck</button>
     <button class="anki-btn" onclick={() => store.openImport("pick")}>Import File</button>
     {#if store.isDemoUser}
@@ -434,6 +459,7 @@
     color: var(--fg);
     gap: 8px;
   }
+  .col-manana { width: 82px; text-align: center; }
   .col-deck {
     flex: 1;
     min-width: 0;
@@ -597,6 +623,8 @@
     text-decoration: underline;
   }
   @media (max-width: 640px) {
+    .col-manana { width: 58px; }
+    .deck-counts, .col-counts-head { gap: 2px; }
     .deck-scroll {
       padding: 10px 8px 16px;
     }

@@ -1480,6 +1480,17 @@
         Edit
       </button>
       <button
+        class="anki-btn undo-btn"
+        title={store.undoLabel ? `Undo ${store.undoLabel} (U)` : "Nothing to undo"}
+        disabled={!store.undoLabel}
+        onclick={(ev) => {
+          ev.currentTarget.blur(); // que el espacio siga mostrando la respuesta, no deshaciendo
+          void performUndo();
+        }}
+      >
+        Undo
+      </button>
+      <button
         class="anki-btn"
         class:jitter-on={jitterOn}
         title="Jitter: variante de la pregunta con IA (queda encendido hasta que lo apagues)"
@@ -1708,6 +1719,9 @@
   .jitter-on { font-weight: 600; }
   .reviewer-screen.jitter-tinte { background: #fde9f0; }
   .reviewer-screen.jitter-tinte-oscuro { background: #3b2330; }
+  .undo-btn, .undo-btn:hover:not(:disabled) { background: #7dd3fc; border-color: #38bdf8; color: #0c2d3f; }
+  .undo-btn:hover:not(:disabled) { background: #bae6fd; }
+  .undo-btn:disabled { opacity: 0.45; }
   .jitter-sel { background: transparent; color: inherit; border: 1px solid var(--border, #8886); border-radius: 6px; padding: 3px 6px; font: inherit; font-size: 0.85em; max-width: 9.5rem; }
   .jitter-espera { opacity: 0.6; font-size: 0.85em; align-self: center; }
   .reviewer-screen {

@@ -338,6 +338,8 @@ async fn puente_estado_cambios_y_aplicar_con_conflicto_por_ultimo_repaso() {
     assert_eq!(cartas.len(), 1);
     let cid = cartas[0]["id"].as_i64().unwrap();
     assert_eq!(cam["notas"].as_array().unwrap().len(), 1);
+    let guid = cam["notas"][0]["guid"].as_str().unwrap();
+    assert_eq!(cam["notas"][0]["contenido"], hash_bytes(format!("{guid}\0P\x1fR\0").as_bytes()));
     let mtime_srv = cartas[0]["mtime_secs"].as_i64().unwrap();
 
     // aplicar: el escritorio repasó (max_rev > rev_sync, el servidor no): gana el escritorio.
@@ -770,7 +772,7 @@ async fn prompts_se_guardan_y_se_informan_por_hash() {
     );
     assert_eq!(
         estado["capacidades"],
-        json!(["inventario", "config", "media", "prompts", "mazo"])
+        json!(["inventario", "config", "media", "prompts", "mazo", "notas_seguras"])
     );
     let leido = cardly_server::prompts::leer(&h.runtime(), "jitter").unwrap();
     assert_eq!((leido.nombre.as_str(), leido.texto.as_str()), ("v1", "texto inventado"));
@@ -947,4 +949,70 @@ async fn un_filtrado_que_ocupa_el_nombre_no_frena_al_escritorio() {
             .rslib("getDeckIdByName", generic::String { val: nombre.into() })
             .await;
     }
+}
+
+#[tokio::test]
+async fn tipo_del_escritorio_reordena_una_vez_sin_duplicar() {
+    let h = Harness::new();
+    let (nid, cid) = h.nota("A").await;
+    let n: anki_proto::notes::Note = h.rslib("getNote", anki_proto::notes::NoteId { nid }).await;
+    let consulta = json!({"tipos": [n.notetype_id], "notas": [nid]});
+    let (s, antes) = h.puente(Method::POST, "/api/puente/inventario", consulta.clone()).await;
+    assert_eq!(s, StatusCode::OK);
+    let anterior = &antes["tipos"][0];
+    let mut nuevo = anterior.clone();
+    nuevo["flds"].as_array_mut().unwrap().reverse();
+    nuevo["tmpls"][0]["afmt"] = json!("<b>{{Back}}</b>");
+    let cambio = json!({"tipos": [{"anterior": anterior, "nuevo": nuevo}]});
+    let (s, r) = h.puente(Method::POST, "/api/puente/config", cambio.clone()).await;
+    assert_eq!(s, StatusCode::OK, "{r}");
+    // Un reintento con los índices antiguos no puede volver a permutar los valores.
+    let (s, _) = h.puente(Method::POST, "/api/puente/config", cambio).await;
+    assert!(!s.is_success());
+    let (_, despues) = h.puente(Method::POST, "/api/puente/inventario", consulta).await;
+    assert_eq!(despues["notas"][0]["campos"], json!(["R", "A"]));
+    assert_eq!(despues["notas"][0]["mid"], n.notetype_id);
+    assert_eq!(despues["tipos"][0]["tmpls"][0]["afmt"], nuevo["tmpls"][0]["afmt"]);
+    assert_eq!(h.buscar(&format!("nid:{nid}")).await, vec![cid]);
+}
+
+#[tokio::test]
+async fn ni_paquete_ni_edicion_desfasada_pisan_cambios_web() {
+    let origen = Harness::new();
+    let (nid, _) = origen.nota("A").await;
+    let paquete = origen.paquete(vec![nid]).await;
+    let h = Harness::new();
+    assert_eq!(h.subir(paquete.clone()).await.0, StatusCode::OK);
+    let consulta = json!({"notas": [nid]});
+    let (_, antes) = h.puente(Method::POST, "/api/puente/inventario", consulta.clone()).await;
+    let mut edicion = antes["notas"][0].clone();
+    edicion["nuevos"] = json!(["B", "R"]);
+    edicion["etiquetas"] = json!(["web"]);
+    let (s, r) = h.puente(Method::POST, "/api/puente/config", json!({"ediciones": [edicion]})).await;
+    assert_eq!(s, StatusCode::OK, "{r}");
+    edicion["nuevos"] = json!(["C", "R"]);
+    let (s, _) = h.puente(Method::POST, "/api/puente/config", json!({"ediciones": [edicion]})).await;
+    assert!(!s.is_success());
+    assert_eq!(h.subir(paquete).await.0, StatusCode::OK);
+    let (_, despues) = h.puente(Method::POST, "/api/puente/inventario", consulta).await;
+    assert_eq!(despues["notas"][0]["campos"], json!(["B", "R"]));
+    assert_eq!(despues["notas"][0]["tags"], json!(["web"]));
+}
+
+#[tokio::test]
+async fn no_descarta_un_campo_editado_entre_inventario_y_config() {
+    let h = Harness::new();
+    let (nid, _) = h.nota("A").await;
+    let n: anki_proto::notes::Note = h.rslib("getNote", anki_proto::notes::NoteId { nid }).await;
+    let consulta = json!({"tipos": [n.notetype_id], "notas": [nid]});
+    let (_, antes) = h.puente(Method::POST, "/api/puente/inventario", consulta.clone()).await;
+    let mut nuevo = antes["tipos"][0].clone();
+    nuevo["flds"].as_array_mut().unwrap().pop();
+    nuevo["tmpls"][0]["afmt"] = json!("{{Front}}");
+    let mut cambio = json!({"anterior": antes["tipos"][0], "nuevo": nuevo, "verificadas": {}});
+    cambio["verificadas"][nid.to_string()] = json!(hash_bytes(b"A\x1fviejo"));
+    let (s, _) = h.puente(Method::POST, "/api/puente/config", json!({"tipos": [cambio]})).await;
+    assert!(!s.is_success());
+    let (_, despues) = h.puente(Method::POST, "/api/puente/inventario", consulta).await;
+    assert_eq!(despues, antes);
 }

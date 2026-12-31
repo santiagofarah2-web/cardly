@@ -9,14 +9,14 @@
 //!
 //! - `GET  /api/puente/estado`: días transcurridos, hora del servidor, mazos, FSRS y prompts.
 //! - `POST /api/puente/respaldo`: respaldo de la colección (antes del primer `aplicar`).
-//! - `POST /api/puente/subir-paquete`: cuerpo = `.apkg` (altas y notas editadas); usa el import de Anki.
-//! - `POST /api/puente/inventario`: qué cartas y archivos de media faltan acá.
-//! - `POST /api/puente/config`: FSRS, presets y límites por mazo del escritorio; crea los mazos que falten.
+//! - `POST /api/puente/subir-paquete`: cuerpo = `.apkg` (altas y media); usa el import de Anki.
+//! - `POST /api/puente/inventario`: faltantes y lectura opcional de tipos y notas para verificar cada parte.
+//! - `POST /api/puente/config`: FSRS, presets, mazos, tipos y ediciones con control de la versión previa.
 //! - `PUT  /api/puente/media/{nombre}`: un archivo de media.
 //! - `PUT  /api/puente/prompts`: prompts de los addons de escritorio (ver prompts.rs).
 //! - `POST /api/puente/aplicar`: estado de cartas y revlog desde el escritorio.
 //! - `POST /api/puente/cambios`: cartas, revlog y notas cambiadas en Cardly.
-//! - `POST /api/puente/exportar-notas`: `.apkg` con las notas pedidas (sin scheduling).
+//! - `POST /api/puente/exportar-notas`: `.apkg` con las notas pedidas (solo para la copia temporal).
 //!
 //! Conflicto de cartas: gana el lado con el último repaso; `mtime` solo desempata (ver `decide`).
 
@@ -478,7 +478,7 @@ async fn estado(state: &AppState, rt: &Arc<UserRuntime>) -> Result<Value, Respon
         "mazos": mazos,
         "fsrs": fsrs,
         "prompts": prompts::hashes(rt),
-        "capacidades": ["inventario", "config", "media", "prompts", "mazo"],
+        "capacidades": ["inventario", "config", "media", "prompts", "mazo", "notas_seguras"],
     }))
 }
 
@@ -605,10 +605,11 @@ async fn importar(state: &AppState, rt: &Arc<UserRuntime>, paquete: &Path) -> Re
     let req = ImportAnkiPackageRequest {
         package_path: paquete.to_string_lossy().to_string(),
         options: Some(ImportAnkiPackageOptions {
-            merge_notetypes: true,
-            // 0 = IF_NEWER (ver import_export.proto)
-            update_notes: 0,
-            update_notetypes: 0,
+            merge_notetypes: false,
+            // NEVER: el paquete solo aporta altas. Las ediciones pasan por config
+            // con comparación del contenido previo bajo el candado de la colección.
+            update_notes: 2,
+            update_notetypes: 2,
             with_scheduling: true,
             with_deck_configs: true,
         }),
@@ -682,6 +683,10 @@ pub async fn subir_paquete_handler(
 #[derive(Debug, Deserialize)]
 pub struct InventarioReq {
     #[serde(default)]
+    pub tipos: Vec<i64>,
+    #[serde(default)]
+    pub notas: Vec<i64>,
+    #[serde(default)]
     pub card_ids: Vec<i64>,
     #[serde(default)]
     pub media: Vec<String>,
@@ -715,8 +720,128 @@ pub async fn inventario_handler(
         .iter()
         .filter(|n| !(nombre_media_valido(n) && rt.media_dir.join(n.as_str()).is_file()))
         .collect();
-    Json(serde_json::json!({ "faltan_cartas": faltan_cartas, "faltan_media": faltan_media }))
-        .into_response()
+    let mut respuesta = serde_json::json!({ "faltan_cartas": faltan_cartas, "faltan_media": faltan_media });
+    if !req.tipos.is_empty() || !req.notas.is_empty() {
+        let path = rt.col_path.clone();
+        let datos = rt.with_exclusive(move |ex| {
+            let nombres: anki_proto::notetypes::NotetypeNames =
+                rpc_exclusivo(&state, ex, "getNotetypeNames", generic::Empty {})?;
+            let mut tipos = Vec::new();
+            for t in nombres.entries {
+                if req.tipos.contains(&t.id) {
+                    tipos.push(leer_tipo(&state, ex, t.id)?);
+                }
+            }
+            let mut notas = Vec::new();
+            if !req.notas.is_empty() {
+                let ids = ex.cerrada(|| {
+                    let db = Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+                    let mut stmt = db.prepare(&format!("SELECT id FROM notes WHERE id IN ({})", in_list(&req.notas)))?;
+                    let filas = stmt.query_map([], |r| r.get::<_, i64>(0))?;
+                    Ok(filas.collect::<rusqlite::Result<Vec<_>>>()?)
+                })?;
+                for nid in ids {
+                    let n: anki_proto::notes::Note =
+                        rpc_exclusivo(&state, ex, "getNote", anki_proto::notes::NoteId { nid })?;
+                    notas.push(serde_json::json!({
+                        "id": nid, "guid": n.guid, "mid": n.notetype_id,
+                        "campos": n.fields, "tags": n.tags, "mod": n.mtime_secs
+                    }));
+                }
+            }
+            Ok((tipos, notas))
+        }).await;
+        match datos {
+            Ok((tipos, notas)) => {
+                respuesta["tipos"] = Value::Array(tipos);
+                respuesta["notas"] = Value::Array(notas);
+            }
+            Err(e) => return fallo(e),
+        }
+    }
+    Json(respuesta).into_response()
+}
+
+fn leer_tipo(state: &AppState, ex: &Exclusiva<'_>, ntid: i64) -> anyhow::Result<Value> {
+    let t: generic::Json = rpc_exclusivo(state, ex, "getNotetypeLegacy", anki_proto::notetypes::NotetypeId { ntid })?;
+    Ok(serde_json::from_slice(&t.json)?)
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CambioTipo {
+    #[serde(default)]
+    verificadas: HashMap<i64, String>,
+    anterior: Value,
+    nuevo: Value,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct Edicion {
+    id: i64,
+    guid: String,
+    mid: i64,
+    campos: Vec<String>,
+    tags: Vec<String>,
+    nuevos: Vec<String>,
+    etiquetas: Vec<String>,
+}
+
+// El esquema afecta a todas las notas del tipo, incluidas las creadas en la web
+// durante la subida. No descartar un campo con datos que el escritorio no vio.
+fn comprobar_borrado(path: &Path, mid: i64, cambio: &CambioTipo, borrados: &[usize]) -> anyhow::Result<()> {
+    let db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let mut stmt = db.prepare("SELECT id, flds FROM notes WHERE mid = ?")?;
+    let mut filas = stmt.query([mid])?;
+    while let Some(fila) = filas.next()? {
+        let nid: i64 = fila.get(0)?;
+        let campos: String = fila.get(1)?;
+        if campos.split('\x1f').enumerate().any(|(i, v)| borrados.contains(&i) && !v.is_empty())
+            && cambio.verificadas.get(&nid) != Some(&crate::cas::hash_bytes(campos.as_bytes()))
+        {
+            return Err(anyhow!("La nota {nid} tiene valores sin confirmar en un campo que se borraría"));
+        }
+    }
+    Ok(())
+}
+
+fn actualizar_contenido(
+    state: &AppState, ex: &mut Exclusiva<'_>, path: &Path, tipos: Vec<CambioTipo>, ediciones: Vec<Edicion>,
+) -> anyhow::Result<()> {
+    for cambio in tipos {
+        let id = cambio.nuevo["id"].as_i64().ok_or_else(|| anyhow!("Falta el id del tipo"))?;
+        if leer_tipo(state, ex, id)? != cambio.anterior {
+            return Err(anyhow!("Cambió el tipo {id} durante la sincronización"));
+        }
+        let antes = cambio.anterior["flds"].as_array().ok_or_else(|| anyhow!("Faltan campos"))?;
+        let ahora = cambio.nuevo["flds"].as_array().ok_or_else(|| anyhow!("Faltan campos"))?;
+        let borrados: Vec<_> = (0..antes.len())
+            .filter(|i| !ahora.iter().any(|f| f["ord"].as_u64() == Some(*i as u64)))
+            .collect();
+        if !borrados.is_empty() {
+            ex.cerrada(|| comprobar_borrado(path, id, &cambio, &borrados))?;
+        }
+        let req = anki_proto::notetypes::UpdateNotetypeLegacyRequest {
+            json: serde_json::to_vec(&cambio.nuevo)?,
+            skip_checks: false,
+        };
+        rpc_exclusivo::<OpChanges>(state, ex, "updateNotetypeLegacy", req)?;
+    }
+    let mut notes = Vec::new();
+    for e in ediciones {
+        let mut n: anki_proto::notes::Note =
+            rpc_exclusivo(state, ex, "getNote", anki_proto::notes::NoteId { nid: e.id })?;
+        if n.guid != e.guid || n.notetype_id != e.mid || n.fields != e.campos || n.tags != e.tags {
+            return Err(anyhow!("Cambió la nota {} durante la sincronización", e.id));
+        }
+        n.fields = e.nuevos;
+        n.tags = e.etiquetas;
+        notes.push(n);
+    }
+    if !notes.is_empty() {
+        let req = anki_proto::notes::UpdateNotesRequest { notes, skip_undo_entry: false };
+        rpc_exclusivo::<OpChanges>(state, ex, "updateNotes", req)?;
+    }
+    Ok(())
 }
 
 #[derive(Debug, Deserialize)]
@@ -738,6 +863,10 @@ pub struct MazoConfig {
 #[derive(Debug, Deserialize)]
 pub struct ConfigReq {
     #[serde(default)]
+    pub tipos: Vec<CambioTipo>,
+    #[serde(default)]
+    pub ediciones: Vec<Edicion>,
+    #[serde(default)]
     pub col: serde_json::Map<String, Value>,
     #[serde(default)]
     pub presets: Vec<Value>,
@@ -757,6 +886,12 @@ pub async fn config_handler(
 }
 
 async fn aplicar_config(state: &Arc<AppState>, rt: &Arc<UserRuntime>, req: ConfigReq) -> Result<Value, Response> {
+    if !req.tipos.is_empty() || !req.ediciones.is_empty() {
+        let app = state.clone();
+        let path = rt.col_path.clone();
+        rt.with_exclusive(move |ex| actualizar_contenido(&app, ex, &path, req.tipos, req.ediciones))
+            .await.map_err(fallo)?;
+    }
     let mut claves = 0;
     for (key, value) in &req.col {
         if value.is_null() || !CLAVES_COL.contains(&key.as_str()) {
@@ -881,7 +1016,7 @@ pub async fn exportar_notas_handler(
     let payload = ExportAnkiPackageRequest {
         out_path: out_path.to_string_lossy().to_string(),
         options: Some(ExportAnkiPackageOptions {
-            with_scheduling: false,
+            with_scheduling: true, // conserva etiquetas y mazos en la copia temporal
             with_deck_configs: false,
             with_media: true,
             legacy: false,
@@ -1009,14 +1144,21 @@ fn leer_cambios(col_path: &Path, desde: i64, mazos: &[String]) -> anyhow::Result
     let mut notas: Vec<serde_json::Value> = Vec::new();
     {
         let q = format!(
-            "SELECT DISTINCT n.id, n.guid, n.mod FROM notes n JOIN cards cards ON cards.nid = n.id \
+            "SELECT DISTINCT n.id, n.guid, n.mod, n.flds, n.tags FROM notes n JOIN cards cards ON cards.nid = n.id \
              WHERE {scope} AND n.mod >= ?1"
         );
         let mut stmt = conn.prepare(&q)?;
         let rows = stmt.query_map(rusqlite::params![desde], |r| {
+            let guid = r.get::<_, String>(1)?;
+            let campos = r.get::<_, String>(3)?;
+            let etiquetas = r.get::<_, String>(4)?;
+            let mut tags: Vec<_> = etiquetas.split_whitespace().collect();
+            tags.sort_unstable();
+            let datos = format!("{guid}\0{campos}\0{}", tags.join(" "));
             Ok(serde_json::json!({
                 "note_id": r.get::<_, i64>(0)?,
-                "guid": r.get::<_, String>(1)?,
+                "guid": guid,
+                "contenido": hex::encode(Sha256::digest(datos.as_bytes())),
                 "mtime": r.get::<_, i64>(2)?,
             }))
         })?;

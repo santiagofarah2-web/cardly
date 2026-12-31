@@ -119,6 +119,14 @@ test.describe("Cardly Add-ons / Plugin System E2E", () => {
     const errors: string[] = [];
     page.on("pageerror", (e) => errors.push(e.message));
 
+    // El usuario compartido ya puede tener repasos de hoy. Aislamos la racha
+    // en el navegador de esta prueba sin sobrescribir la del servidor.
+    await page.route("**/api/plugins", (route) =>
+      route.fulfill({ json: { plugins: [], states: {} } })
+    );
+    await page.route("**/api/plugins/session-streak/state", (route) =>
+      route.fulfill({ status: 204 })
+    );
     await login(page);
 
     await page.getByRole("button", { name: "Add", exact: true }).click();
@@ -185,11 +193,11 @@ test.describe("Cardly Add-ons / Plugin System E2E", () => {
 
     const reviewerSlot = page.locator('[data-plugin-slot="reviewer:actions"]');
     const badge = reviewerSlot.locator(".cardly-streak-badge");
-    await expect(badge).toContainText("0 reviewed");
+    await expect(badge).toHaveText("0 reviewed");
 
     await page.getByRole("button", { name: /Show Answer/ }).click();
     await page.locator("button.ease-btn", { hasText: "Good" }).click();
-    await expect(badge).toContainText("1 reviewed");
+    await expect(badge).toHaveText("1 reviewed");
 
     await page.keyboard.press("Control+Shift+A");
     await expect(addonsWindow).toBeVisible();
@@ -206,7 +214,7 @@ test.describe("Cardly Add-ons / Plugin System E2E", () => {
     await addonsWindow.getByRole("button", { name: "Toggle Enabled" }).click();
     await addonsWindow.getByRole("button", { name: "Close" }).click();
 
-    await expect(badge).toContainText("1 reviewed");
+    await expect(badge).toHaveText("1 reviewed");
     expect(errors).toEqual([]);
   });
 

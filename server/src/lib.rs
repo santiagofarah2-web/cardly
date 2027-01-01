@@ -4,6 +4,7 @@
 pub mod ai;
 pub mod auth;
 pub mod cas;
+pub mod claude_cli;
 pub mod comentarios;
 pub mod jitter;
 pub mod manana;

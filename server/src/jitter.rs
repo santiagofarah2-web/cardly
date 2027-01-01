@@ -12,7 +12,8 @@
 //!
 //! Los prompts llegan por el puente (ver prompts.rs). Clave en `CARDLY_OPENROUTER_API_KEY`;
 //! modelos permitidos en `CARDLY_JITTER_MODELOS` (JSON `[{"id":..,"label":..}]` o ids separados
-//! por coma); esfuerzo en `CARDLY_JITTER_ESFUERZO`; tope diario en `CARDLY_JITTER_TOPE_USD_DIA`
+//! por coma), donde `suscripcion/...` usa la suscripción de Claude (ver claude_cli.rs), sin tope
+//! en dólares; esfuerzo en `CARDLY_JITTER_ESFUERZO`; tope diario en `CARDLY_JITTER_TOPE_USD_DIA`
 //! (por defecto 0.5).
 
 mod labs;
@@ -49,6 +50,7 @@ use sha1::Digest as _;
 use sha1::Sha1;
 use tokio::sync::watch;
 
+use crate::claude_cli;
 use crate::comentarios::auth;
 use crate::comentarios::nota_ctx;
 use crate::comentarios::now_secs;
@@ -299,6 +301,10 @@ fn preparar(motor: &Arc<Motor>, t: &Trabajo) -> Result<Reserva, Resultado> {
     if let Ok(motivo) = fallo {
         return Err(Resultado::Fallo(motivo));
     }
+    // La suscripción no cobra por llamada: no reserva ni mira el tope.
+    if claude_cli::modelo(&c.modelo).is_some() {
+        return Ok(Reserva { motor: motor.clone(), carpeta: c.carpeta.clone(), usd: 0.0 });
+    }
     let mut reservado = candado(&motor.reservado);
     let en_curso = reservado.get(&c.carpeta).copied().unwrap_or(0.0);
     let gastado = gastado_24h(&db);
@@ -396,7 +402,7 @@ where
 }
 
 // ---------------------------------------------------------------------------
-// OpenRouter
+// Modelo
 // ---------------------------------------------------------------------------
 
 /// El JSON de la salida, tolerando ``` o texto alrededor.
@@ -422,6 +428,11 @@ fn interpretar(estado: u16, texto: &str) -> Result<(Value, f64), Falla> {
 }
 
 async fn llamar(modelo: String, esquema: &'static str, sistema: String, usuario: String) -> Result<(Value, f64), Falla> {
+    if let Some(m) = claude_cli::modelo(&modelo) {
+        let esfuerzo = esfuerzo();
+        let pedido = claude_cli::Pedido { modelo: m, esfuerzo: &esfuerzo, sistema: &sistema, usuario: &usuario, esquema, segundos: 90 };
+        return claude_cli::pedir(pedido).await.map(|v| (v, 0.0)).map_err(|e| Falla::Transporte(e, 0.0));
+    }
     let clave = std::env::var("CARDLY_OPENROUTER_API_KEY")
         .or_else(|_| std::env::var("OPENROUTER_API_KEY"))
         .map_err(|_| Falla::Transporte("Falta CARDLY_OPENROUTER_API_KEY en el servidor".into(), 0.0))?;
@@ -724,6 +735,19 @@ mod tests {
         let (r, _) = pedir(&motor, chico(3), modelo(&n, buena(0.001))).await;
         assert!(matches!(r, Resultado::Tope(_)));
         assert_eq!(n.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn la_suscripcion_no_mira_el_tope() {
+        let dir = tempfile::tempdir().unwrap();
+        let motor = Arc::new(Motor::default());
+        let n = Arc::new(AtomicUsize::new(0));
+        let mut t = trabajo(dir.path(), 1);
+        t.clave.modelo = "suscripcion/claude-opus-5-6".into();
+        t.tope = 0.0;
+        let (r, _) = pedir(&motor, t, modelo(&n, buena(0.0))).await;
+        assert!(matches!(r, Resultado::Lista(_)));
+        assert_eq!(gasto(dir.path()), 0.0);
     }
 
     #[test]

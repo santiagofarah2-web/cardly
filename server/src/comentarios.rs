@@ -13,8 +13,9 @@
 //! Límite conocido: si se deshace el plan con Cmd+Z en Cardly, el plan sigue marcado «aplicado» y los
 //! comentarios «resueltos» (no se detecta el deshacer).
 //!
-//! La clave de OpenRouter vive en `OPENROUTER_API_KEY` (variable del servidor). El modelo y el
-//! esfuerzo en `CARDLY_COMENTARIOS_MODELO` y `CARDLY_COMENTARIOS_ESFUERZO`.
+//! El modelo y el esfuerzo van en `CARDLY_COMENTARIOS_MODELO` y `CARDLY_COMENTARIOS_ESFUERZO`. Con
+//! `suscripcion/...` se usa la suscripción de Claude (ver claude_cli.rs), sin tope en dólares; con
+//! otro id, OpenRouter y su clave `CARDLY_OPENROUTER_API_KEY`.
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -56,6 +57,7 @@ use serde_json::Value;
 
 use crate::auth::authenticate_request;
 use crate::auth::has_valid_api_token;
+use crate::claude_cli;
 use crate::rpc::call_rslib_method;
 use crate::user_runtime::UserRuntime;
 use crate::AppState;
@@ -541,7 +543,7 @@ fn v_suspension(a: &Value, tipo: &str, ctx: &Ctx, avisos: &mut Vec<String>) -> O
 }
 
 // ---------------------------------------------------------------------------
-// OpenRouter
+// Modelo
 // ---------------------------------------------------------------------------
 
 fn esquema_plan() -> Value {
@@ -567,10 +569,20 @@ fn esquema_plan() -> Value {
     })
 }
 
+fn modelo_llm() -> String {
+    std::env::var("CARDLY_COMENTARIOS_MODELO").unwrap_or_else(|_| "anthropic/claude-opus-5.5".into())
+}
+
 async fn llamar_llm(sistema: &str, usuario: &str) -> Result<(Value, f64, String), String> {
-    let clave = std::env::var("CARDLY_OPENROUTER_API_KEY").or_else(|_| std::env::var("OPENROUTER_API_KEY")).map_err(|_| "Falta CARDLY_OPENROUTER_API_KEY en el servidor".to_string())?;
-    let modelo = std::env::var("CARDLY_COMENTARIOS_MODELO").unwrap_or_else(|_| "anthropic/claude-opus-5.5".into());
+    let modelo = modelo_llm();
     let esfuerzo = std::env::var("CARDLY_COMENTARIOS_ESFUERZO").unwrap_or_else(|_| "medium".into());
+    if let Some(m) = claude_cli::modelo(&modelo) {
+        let esquema = esquema_plan().to_string();
+        let pedido = claude_cli::Pedido { modelo: m, esfuerzo: &esfuerzo, sistema, usuario, esquema: &esquema, segundos: 240 };
+        let plan = claude_cli::pedir(pedido).await?;
+        return Ok((plan, 0.0, modelo));
+    }
+    let clave = std::env::var("CARDLY_OPENROUTER_API_KEY").or_else(|_| std::env::var("OPENROUTER_API_KEY")).map_err(|_| "Falta CARDLY_OPENROUTER_API_KEY en el servidor".to_string())?;
     let cuerpo = json!({
         "model": modelo,
         "messages": [{"role": "system", "content": sistema}, {"role": "user", "content": usuario}],
@@ -691,7 +703,7 @@ pub async fn plan_handler(State(state): State<Arc<AppState>>, headers: HeaderMap
         let gastado: f64 = db
             .query_row("select coalesce(sum(usd),0) from planes where creado > ?1", params![now_secs() - 86400], |r| r.get(0))
             .unwrap_or(0.0);
-        if gastado >= tope {
+        if gastado >= tope && claude_cli::modelo(&modelo_llm()).is_none() {
             return err(StatusCode::TOO_MANY_REQUESTS, format!("Tope diario de gasto alcanzado (US$ {gastado:.2} de {tope:.2} en 24 h). Se reinicia solo."));
         }
     }
@@ -881,10 +893,10 @@ pub async fn ajustes_handler(State(state): State<Arc<AppState>>, headers: Header
         .unwrap_or((0.0, 0));
     Json(json!({
         "comentarios": {
-            "modelo": std::env::var("CARDLY_COMENTARIOS_MODELO").unwrap_or_else(|_| "anthropic/claude-opus-5.5".into()),
+            "modelo": modelo_llm(),
             "esfuerzo": std::env::var("CARDLY_COMENTARIOS_ESFUERZO").unwrap_or_else(|_| "medium".into()),
             "tope_usd_dia": tope, "gastado_24h": gastado, "planes_24h": planes,
-            "clave": std::env::var("CARDLY_OPENROUTER_API_KEY").or_else(|_| std::env::var("OPENROUTER_API_KEY")).is_ok()
+            "clave": claude_cli::credencial(&modelo_llm())
         }
     })).into_response()
 }

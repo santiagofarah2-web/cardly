@@ -333,7 +333,7 @@
         </div>
 
         <div class="tarjeta ia-b">
-          <div class="tarjeta-h"><b>✦ Plan de la IA</b>{#if plan0}<span class="dim">{plan0.modelo} · {Math.round(plan0.segundos)} s · US$ {plan0.usd.toFixed(3)}</span>{/if}</div>
+          <div class="tarjeta-h"><b>✦ Plan de la IA</b>{#if plan0}<span class="dim">{plan0.modelo} · {Math.round(plan0.segundos)} s{plan0.usd > 0 ? ` · US$ ${plan0.usd.toFixed(3)}` : ""}</span>{/if}</div>
           {#if pensando}
             <div><b>Pensando…</b> <span class="dim">suele tardar entre 15 y 60 segundos.</span></div>
           {:else if plan0?.estado === "listo"}

@@ -58,6 +58,17 @@ RUN npm ci || npm install
 RUN npm run build
 
 # ============================================================================
+# Claude Code: solo lo usan los modelos `suscripcion/...` (server/src/claude_cli.rs)
+# ============================================================================
+FROM debian:bookworm-slim AS claude
+ARG CLAUDE_CODE_VERSION=2.1.332
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl \
+    && curl -fsSL https://claude.ai/install.sh -o /tmp/install.sh \
+    && bash /tmp/install.sh "$CLAUDE_CODE_VERSION" \
+    && cp -L /root/.local/bin/claude /claude \
+    && /claude --version
+
+# ============================================================================
 # Stage 3: Minimal runtime image
 # ============================================================================
 FROM debian:bookworm-slim AS runtime
@@ -71,6 +82,7 @@ RUN useradd --create-home --shell /usr/sbin/nologin cardly
 
 WORKDIR /app
 COPY --from=builder /build/server/target/release/cardly-server /app/cardly-server
+COPY --from=claude /claude /usr/local/bin/claude
 COPY --from=builder /build/anki-upstream/out/qt/_aqt/data/web /app/web-upstream
 COPY --from=web-builder /build/web/dist /app/web-shell
 COPY LICENSE /app/LICENSE

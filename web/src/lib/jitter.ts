@@ -1,4 +1,4 @@
-// Jitter: ajustes locales y llamadas al servidor. La clave de OpenRouter nunca llega al navegador.
+// Jitter: ajustes locales y llamadas al servidor. Las credenciales nunca llegan al navegador.
 
 const K_ACTIVO = "cardly_jitter_activo";
 const K_MODELO = "cardly_jitter_modelo";
@@ -22,6 +22,9 @@ export type JitterConfig = {
   gastado_24h: number;
   variantes_24h: number;
 };
+
+/** Modelo que corre con la suscripción de Claude: no tiene costo por llamada. */
+export const esSuscripcion = (modelo: string) => modelo.startsWith("suscripcion/");
 
 /** Jitter encendido: global, se queda así hasta que se apague. */
 export function jitterActivo(): boolean {

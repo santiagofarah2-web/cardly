@@ -150,7 +150,7 @@
           <button class="anki-btn" onclick={() => { void descartar(); open = false; }}>Descartar</button>
           <button class="anki-btn primary" disabled={ocupado} onclick={aplicar}>{ocupado ? "Aplicando…" : "Aplicar marcadas"}</button>
         </div>
-        <div class="dim small">US$ {plan.usd.toFixed(3)} · {plan.segundos.toFixed(0)} s</div>
+        <div class="dim small">{plan.usd > 0 ? `US$ ${plan.usd.toFixed(3)}` : "suscripción"} · {plan.segundos.toFixed(0)} s</div>
       {/if}
     </div>
   </div>

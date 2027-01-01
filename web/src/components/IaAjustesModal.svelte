@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onMount } from "svelte";
   import { store } from "../lib/store.svelte";
-  import { cargarConfig, elegirModelo, elegirModo, modeloElegido, modoElegido, MODOS_POR_DEFECTO, type JitterConfig, type Modo } from "../lib/jitter";
+  import { cargarConfig, esSuscripcion, elegirModelo, elegirModo, modeloElegido, modoElegido, MODOS_POR_DEFECTO, type JitterConfig, type Modo } from "../lib/jitter";
 
   type Aj = { modelo: string; esfuerzo: string; tope_usd_dia: number; gastado_24h: number; planes_24h: number; clave: boolean };
   let aj = $state<Aj | null>(null);
@@ -37,8 +37,8 @@
       <dl>
         <dt>Modelo</dt><dd>{aj.modelo}</dd>
         <dt>Esfuerzo</dt><dd>{aj.esfuerzo}</dd>
-        <dt>Clave OpenRouter</dt><dd>{aj.clave ? "configurada en el servidor" : "falta"}</dd>
-        <dt>Gasto 24 h</dt><dd>US$ {aj.gastado_24h.toFixed(3)} de {aj.tope_usd_dia.toFixed(2)} · {aj.planes_24h} plan(es)</dd>
+        <dt>{esSuscripcion(aj.modelo) ? "Token de Claude" : "Clave OpenRouter"}</dt><dd>{aj.clave ? "configurada en el servidor" : "falta"}</dd>
+        <dt>Gasto 24 h</dt><dd>{esSuscripcion(aj.modelo) ? "suscripción de Claude" : `US$ ${aj.gastado_24h.toFixed(3)} de ${aj.tope_usd_dia.toFixed(2)}`} · {aj.planes_24h} plan(es)</dd>
       </dl>
       <p class="dim">Modelo, esfuerzo y tope se cambian en las variables de Railway (sin tocar código). Atajo en el repaso: C.</p>
     {/if}
@@ -58,7 +58,7 @@
           </select>
         </dd>
         <dt>Esfuerzo</dt><dd>{jit.esfuerzo}</dd>
-        <dt>Gasto 24 h</dt><dd>US$ {jit.gastado_24h.toFixed(3)} de {jit.tope_usd_dia.toFixed(2)} · {jit.variantes_24h} variante(s)</dd>
+        <dt>Gasto 24 h</dt><dd>{esSuscripcion(modeloJ) ? "suscripción de Claude" : `US$ ${jit.gastado_24h.toFixed(3)} de ${jit.tope_usd_dia.toFixed(2)}`} · {jit.variantes_24h} variante(s)</dd>
       </dl>
       <p class="dim">Se activa por mazo con el botón «Jitter» del repaso. Cambiar de modelo no requiere reiniciar nada; las variantes se guardan por carta y modelo.</p>
     {/if}

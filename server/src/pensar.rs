@@ -37,6 +37,7 @@ use serde::Deserialize;
 use serde_json::json;
 use serde_json::Value;
 
+use crate::claude_cli;
 use crate::comentarios::auth;
 use crate::comentarios::err;
 use crate::comentarios::now_secs;
@@ -57,6 +58,9 @@ use crate::AppState;
 const FORMATOS: [&str; 4] = ["caso", "caso", "correcta", "erronea"];
 const SEG_PREGUNTADOR: u64 = 20;
 const SEG_JUEZ: u64 = 45;
+/// Lo que se suma al plazo con la suscripción, por el arranque del programa. El plazo total debe
+/// quedar bajo `SEG_HUERFANA`.
+const SEG_ARRANQUE_CLI: u64 = 10;
 /// Pasado este plazo sin terminar ya nadie trabaja en la fila: hubo un reinicio o falló la
 /// escritura final.
 const SEG_HUERFANA: i64 = 60;
@@ -332,8 +336,15 @@ async fn pedir(clave: &str, nombre: &str, sistema: &str, usuario: &Value, esquem
     (salida, v["usage"]["cost"].as_f64())
 }
 
-/// Sin reserva dentro del tope diario no hay llamada.
+/// Por OpenRouter, sin reserva dentro del tope diario no hay llamada. La suscripción no cobra.
 async fn llamar(rt: &UserRuntime, ejercicio_id: i64, nombre: &str, sistema: &str, usuario: &Value, esquema: Value, segundos: u64) -> Result<Value, String> {
+    let id_modelo = modelo();
+    if let Some(m) = claude_cli::modelo(&id_modelo) {
+        let (esfuerzo, usuario, esquema) = (esfuerzo(), usuario.to_string(), esquema.to_string());
+        let segundos = segundos + SEG_ARRANQUE_CLI;
+        let pedido = claude_cli::Pedido { modelo: m, esfuerzo: &esfuerzo, sistema, usuario: &usuario, esquema: &esquema, segundos };
+        return claude_cli::pedir(pedido).await;
+    }
     let clave = clave_api().ok_or("Falta CARDLY_OPENROUTER_API_KEY en el servidor")?;
     let reserva = reservar(rt, ejercicio_id).map_err(|e| e.to_string())?.ok_or("tope diario")?;
     let (salida, costo) = pedir(&clave, nombre, sistema, usuario, esquema, segundos).await;
@@ -478,7 +489,7 @@ pub async fn config_handler(State(state): State<Arc<AppState>>, headers: HeaderM
         Err(e) => return e,
     };
     responder_con(abrir_db(&rt).and_then(|db| gastado_24h(&db)).map_err(interno).map(|gastado| {
-        let disponible = clave_api().is_some()
+        let disponible = claude_cli::credencial(&modelo())
             && prompts::leer(&rt, "pensar_pregunta").is_some()
             && prompts::leer(&rt, "pensar_juez").is_some();
         json!({

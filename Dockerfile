@@ -61,7 +61,8 @@ RUN npm run build
 # Claude Code: solo lo usan los modelos `suscripcion/...` (server/src/claude_cli.rs)
 # ============================================================================
 FROM debian:bookworm-slim AS claude
-ARG CLAUDE_CODE_VERSION=2.1.332
+# Los alias `opus` y `sonnet` van al último modelo que conoce esta versión: subirla al salir uno nuevo.
+ARG CLAUDE_CODE_VERSION=2.1.358
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl \
     && curl -fsSL https://claude.ai/install.sh -o /tmp/install.sh \
     && bash /tmp/install.sh "$CLAUDE_CODE_VERSION" \

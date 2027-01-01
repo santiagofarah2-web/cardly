@@ -4,7 +4,7 @@
 //! Modelos de Claude con la suscripción del dueño, a través del programa oficial `claude -p`.
 //!
 //! Se usa cuando el id del modelo empieza con `suscripcion/` (por ejemplo
-//! `suscripcion/claude-opus-5-6`). Requiere `CLAUDE_CODE_OAUTH_TOKEN`, que se crea con
+//! `suscripcion/claude-opus-5-6`, o `suscripcion/opus` para el último Opus). Requiere `CLAUDE_CODE_OAUTH_TOKEN`, que se crea con
 //! `claude setup-token`. Es solo para uso personal: los términos de Anthropic no permiten atender
 //! a otras personas con una suscripción.
 //!
